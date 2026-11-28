@@ -194,6 +194,7 @@ export function compileBlock(
   const destructure = contextKeys.length > 0 ? `const { ${contextKeys.join(', ')} } = __ctx;\n` : '';
   const params = contextKeys.length > 0 ? '__inputs, __ctx = {}' : '__inputs';
 
+  const hasEmbeddedSpans = stripped.includes('// @flow-node-start:');
   let body: string;
   if (GENERATE_DECL_RE.test(stripped)) {
     const positional = positionalInputNames(source);
@@ -202,7 +203,7 @@ export function compileBlock(
       : 'generate(__inputs)';
     body = [
       destructure + 'return await (async () => {',
-      stripped,
+      ...(hasEmbeddedSpans ? [stripped] : ['// @flow-node-start:{"id":"self"}', stripped, '// @flow-node-end:self']),
       '',
       'if (typeof generate !== "function") {',
       '  throw new Error("Block must define a function named generate");',
@@ -221,7 +222,9 @@ export function compileBlock(
     body = [
       destructure + 'const input = __makeInput(__inputs);',
       'const __raw = await (async () => {',
+      '// @flow-node-start:{"id":"self"}',
       stripped,
+      '// @flow-node-end:self',
       '})();',
       'return __normalizeScriptReturn(__raw);',
     ].join('\n');

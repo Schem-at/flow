@@ -669,7 +669,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
           );
         }
       }
-      return `${resultVar.get(real)!}[${literal(key)}]`;
+      return `${resultVar.get(real)!}?.[${literal(key)}]`;
     }
     throw new FlowCompileError(`Unsupported source node type "${node.type}"`);
   };
@@ -772,19 +772,24 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       );
     }
     lines.push(`// ── block: ${node.data.label || id} ──`);
+    const spanMeta = JSON.stringify({ id, label: node.data.label || id });
     if (isSimpleScriptSource(node.data.code!)) {
       lines.push(`const ${blockVar.get(id)} = (function () {`);
       lines.push('return async function generate(__inputs) {');
       lines.push('const input = __makeInput(__inputs);');
       lines.push('const __raw = await (async () => {');
+      lines.push(`// @flow-node-start:${spanMeta}`);
       lines.push(stripped);
+      lines.push(`// @flow-node-end:${id}`);
       lines.push('})();');
       lines.push('return __normalizeScriptReturn(__raw);');
       lines.push('};');
       lines.push('})();');
     } else {
       lines.push(`const ${blockVar.get(id)} = (function () {`);
+      lines.push(`// @flow-node-start:${spanMeta}`);
       lines.push(stripped);
+      lines.push(`// @flow-node-end:${id}`);
       lines.push('return generate;');
       lines.push('})();');
     }
@@ -816,7 +821,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     lines.push('      __trace[__id] = { value: __v, ms: __now() - __t0, status: "ok" };');
     lines.push('      return __v;');
     lines.push('    } catch (__e) {');
-    lines.push('      __trace[__id] = { value: undefined, ms: __now() - __t0, status: "error", message: (__e && __e.message) ? String(__e.message) : String(__e) };');
+    lines.push('      __trace[__id] = { value: undefined, ms: __now() - __t0, status: "error", message: (__e && __e.message) ? String(__e.message) : String(__e), stack: (__e && __e.stack) ? String(__e.stack) : undefined };');
     lines.push('      return undefined;');
     lines.push('    }');
     lines.push('  };');

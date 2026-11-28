@@ -143,4 +143,126 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
       hasWindow: false,
     });
   });
+
+  it('remaps Psychoscript error line numbers back to exact 1-based user lines (single node and folded flow)', async () => {
+    const service = new SynthaseService();
+    const single = await service.executeScript(
+      [
+        'const a = 1;',
+        'const b = 2;',
+        'const c = unknownBoomVar + a + b;',
+        'return c;',
+      ].join('\n'),
+    );
+    expect(single.success).toBe(false);
+    expect(single.error?.message).toMatch(/line 3\b/i);
+
+    const flow = {
+      nodes: [
+        {
+          id: 'good',
+          type: 'code',
+          data: { label: 'Good', code: 'return 10;' },
+        },
+        {
+          id: 'bad',
+          type: 'code',
+          data: {
+            label: 'Bad Node',
+            code: [
+              'const x = input.number("x", 1);',
+              'const y = x + 1;',
+              'const z = (null).boom + y;',
+              'return z;',
+            ].join('\n'),
+          },
+        },
+        { id: 'out', type: 'output', data: { label: 'res' } },
+      ],
+      edges: [
+        { source: 'good', sourceHandle: 'output', target: 'bad', targetHandle: 'x' },
+        { source: 'bad', sourceHandle: 'output', target: 'out', targetHandle: 'input' },
+      ],
+    };
+
+    // Non-trace folded run: error points at line 3 and identifies nodeId 'bad'.
+    const folded = compileFlow(flow);
+    const hardRes = await service.executeScript(folded.source, {});
+    expect(hardRes.success).toBe(false);
+    expect(hardRes.error?.nodeId).toBe('bad');
+    expect(hardRes.error?.message).toMatch(/line 3\b/i);
+
+    // Trace folded run: __trace.bad.message also carries remapped line 3.
+    const tracedCompiled = compileFlow(flow, { trace: true });
+    const traceRes = await service.executeScript(tracedCompiled.source, {});
+    expect(traceRes.success).toBe(true);
+    const trace = (traceRes.result as any).__trace;
+    expect(trace.bad.status).toBe('error');
+    expect(trace.bad.message).toMatch(/line 3\b/i);
+  });
+
+  it('bridges Schemati, Image (incl. Grid.toRgba), Bytes, and Mcfunction inside Psychoscript', async () => {
+    let uploadedBytes: Uint8Array | null = null;
+    const base = await new SynthaseService().executeScript(`
+      const b = Build.create("seed");
+      b.box(0, 0, 0, 1, 1, 1, "stone");
+      return b;
+    `);
+    const seedSchem = (base.result as any).output;
+    const seedBytes = Uint8Array.from(atob(seedSchem.toSchematicB64()), (c) => c.charCodeAt(0));
+
+    const service = new SynthaseService({
+      Schemati: {
+        searchSchematics: async (opts: any) => [{ id: 's1', shortId: 'ab12', name: `Found ${opts.search}` }],
+        getSchematicData: async () => ({ format: 'schem', data: seedBytes, metadata: { name: 'seed.schem' } }),
+        getTags: async () => ['house', 'terrain'],
+        uploadSchematic: async (payload: any, opts: any) => {
+          uploadedBytes = payload.data;
+          return { id: 'up1', shortId: 'up1', name: opts.name };
+        },
+      },
+    });
+
+    const res = await service.executeScript(`
+      const tags = await Schemati.getTags();
+      const hits = await Schemati.searchSchematics({ search: "cabin" });
+      const fetched = await Schemati.getSchematic("ab12");
+      fetched.set(2, 0, 0, "gold_block");
+      const uploaded = await Schemati.uploadSchematic(fetched, { name: "remixed" });
+
+      const grid = Grid.fromField(Field.perlin2(0.1, 7, 2), 8, 8).normalize();
+      const img = Image.fromField(grid, "terrain");
+
+      const encoded = Bytes.toBase64(Bytes.fromUtf8("hi!"));
+      const decoded = Bytes.toUtf8(Bytes.fromBase64(encoded));
+
+      const mc = Mcfunction.builder()
+        .comment("demo")
+        .setblock([0, 1, 0], "stone")
+        .toString();
+
+      return {
+        tags,
+        firstId: Schemati.displayId(hits[0]),
+        blocks: fetched.blockCount(),
+        uploadedName: uploaded.name,
+        imgSize: [img.width, img.height, img.data.length],
+        decoded,
+        mc,
+      };
+    `);
+
+    expect(res.success).toBe(true);
+    const out = res.result as any;
+    expect(out.tags).toEqual(['house', 'terrain']);
+    expect(out.firstId).toBe('ab12');
+    expect(out.blocks).toBe(9);
+    expect(out.uploadedName).toBe('remixed');
+    expect(uploadedBytes).toBeInstanceOf(Uint8Array);
+    expect((uploadedBytes as unknown as Uint8Array).byteLength).toBeGreaterThan(20);
+    expect(out.imgSize).toEqual([8, 8, 8 * 8 * 4]);
+    expect(out.decoded).toBe('hi!');
+    expect(out.mc).toContain('# demo');
+    expect(out.mc).toContain('setblock ~0 ~1 ~0 minecraft:stone');
+  });
 });

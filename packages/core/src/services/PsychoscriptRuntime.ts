@@ -8,9 +8,10 @@
  *   - Exposes Nucleation's kid-friendly + pro-capable classes (`Build`, `Grid`, `Field`,
  *     `Material`, `Palette`, `Sim`, `world`, `input.*`, `preview`, `ask`) with automatic
  *     4,096-block write-batching (`prepareBlock` + `setBlocksRaw`).
- *   - Marshals native Nucleation objects (`Schematic`, `Grid2D`, `Field`, `TickSimulation`)
- *     transparently across the VM boundary so multi-node graphs, viewers, and exporters
- *     work with zero raw WASM pointer leakage.
+ *   - Exposes confined Flow host bridges (`Schemati`, `Blocks`, `Image`, `Bytes`,
+ *     `Mcfunction`, `Progress`/`progress`, `Logger`, `Random`, `Calculator`, `Easing`, `Table`).
+ *   - Remaps Psychoscript prelude/folded-flow line numbers back to exact 1-based line
+ *     numbers inside each user code node.
  */
 
 import { Runtime, Host } from 'psychoscript';
@@ -24,7 +25,7 @@ import {
 import { loadedNucleationModule, initializeSchematicProvider } from '../utils/schematic.js';
 import { isNativeSchematic, nativeValueType } from '../utils/native-values.js';
 import { isSchematicData } from '../types/index.js';
-import { base64ToBytes } from '../utils/base64.js';
+import { base64ToBytes, bytesToBase64 } from '../utils/base64.js';
 import type { ContextProviders } from './SynthaseService.js';
 
 export interface PsychoscriptExecuteOptions {
@@ -34,13 +35,149 @@ export interface PsychoscriptExecuteOptions {
   onAsk?: (prompt: string, options: string[], call: { key: string }) => unknown;
 }
 
-/**
- * Pure-JS helpers injected right after Nucleation's `SCRIPT_PRELUDE`:
- * - `__hydrateValue`: turns host-registered `{ __nucHandle, __nucKind }` into `Build`/`Grid`/`Field`/`Sim`
- * - `__makeInput`: powers `input.slider(...)`, `input.block(...)`, `input.build(...)`, etc.
- * - `__normalizeNodeReturn`: turns `return house` into `{ output: house }` while preserving `{ a, b }`
- * - `Random`, `Progress`, `progress`, `Logger`, `Table`, `Calculator`, `Easing`, `Vec2`, `Vec3`
- */
+// ---------------------------------------------------------------------------
+// Line-number remapping (prelude + folded multi-node spans -> exact user lines)
+// ---------------------------------------------------------------------------
+
+interface NodeLineSpan {
+  id: string;
+  label?: string;
+  /** 1-based line in fullProgram of the FIRST line of user source inside this node. */
+  startLine: number;
+  /** 1-based line in fullProgram of the LAST line of user source inside this node. */
+  endLine: number;
+}
+
+interface LineSpanIndex {
+  spans: NodeLineSpan[];
+  entryLine: number;
+}
+
+const NODE_START_RE = /^\s*\/\/\s*@flow-node-start:(\{.*\})\s*$/;
+const NODE_END_RE = /^\s*\/\/\s*@flow-node-end:(.+)\s*$/;
+
+function buildLineSpanIndex(fullProgram: string): LineSpanIndex {
+  const lines = fullProgram.split('\n');
+  const spans: NodeLineSpan[] = [];
+  const stack: Array<{ id: string; label?: string; startLine: number }> = [];
+  let entryLine = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1; // 1-based
+    const line = lines[i];
+    if (!entryLine && line.startsWith('const __entry =')) {
+      entryLine = lineNo;
+    }
+    const startMatch = NODE_START_RE.exec(line);
+    if (startMatch) {
+      try {
+        const meta = JSON.parse(startMatch[1]) as { id?: string; label?: string };
+        stack.push({ id: String(meta.id ?? 'self'), label: meta.label, startLine: lineNo + 1 });
+      } catch {
+        stack.push({ id: 'self', startLine: lineNo + 1 });
+      }
+      continue;
+    }
+    if (NODE_END_RE.test(line) && stack.length > 0) {
+      const top = stack.pop()!;
+      spans.push({
+        id: top.id,
+        label: top.label,
+        startLine: top.startLine,
+        endLine: Math.max(top.startLine, lineNo - 1),
+      });
+    }
+  }
+  return { spans, entryLine };
+}
+
+function mapProgramLine(
+  lineNo: number,
+  index: LineSpanIndex,
+): { line: number; nodeId?: string; label?: string } {
+  // Prefer the innermost matching span (if nested in a group/map subgraph).
+  let best: NodeLineSpan | null = null;
+  for (const span of index.spans) {
+    if (lineNo >= span.startLine && lineNo <= span.endLine) {
+      if (!best || span.endLine - span.startLine < best.endLine - best.startLine) {
+        best = span;
+      }
+    }
+  }
+  if (best) {
+    return {
+      line: lineNo - best.startLine + 1,
+      nodeId: best.id !== 'self' ? best.id : undefined,
+      label: best.label,
+    };
+  }
+  if (index.entryLine > 0 && lineNo >= index.entryLine) {
+    return { line: Math.max(1, lineNo - index.entryLine + 1) };
+  }
+  return { line: lineNo };
+}
+
+function remapVmText(
+  text: string,
+  index: LineSpanIndex,
+): { text: string; nodeId?: string; label?: string; lineNumber?: number } {
+  let nodeId: string | undefined;
+  let label: string | undefined;
+  let lineNumber: number | undefined;
+
+  const remapped = text
+    .replace(/\b(line\s+)(\d+)\b/gi, (_full, prefix: string, rawLine: string) => {
+      const orig = Number(rawLine);
+      if (!Number.isFinite(orig) || orig <= 0) return _full;
+      const hit = mapProgramLine(orig, index);
+      if (lineNumber === undefined) lineNumber = hit.line;
+      if (!nodeId && hit.nodeId) nodeId = hit.nodeId;
+      if (!label && hit.label) label = hit.label;
+      return `${prefix}${hit.line}`;
+    })
+    .replace(/(:)(\d+)(:\d+)/g, (_full, colon: string, rawLine: string, colPart: string) => {
+      const orig = Number(rawLine);
+      if (!Number.isFinite(orig) || orig <= 0) return _full;
+      const hit = mapProgramLine(orig, index);
+      if (lineNumber === undefined) lineNumber = hit.line;
+      if (!nodeId && hit.nodeId) nodeId = hit.nodeId;
+      if (!label && hit.label) label = hit.label;
+      return `${colon}${hit.line}${colPart}`;
+    });
+
+  return { text: remapped, nodeId, label, lineNumber };
+}
+
+function remapTraceErrors(value: unknown, index: LineSpanIndex): void {
+  if (!value || typeof value !== 'object') return;
+  const trace = (
+    value as {
+      __trace?: Record<string, { status?: string; message?: string; stack?: string }>;
+    }
+  ).__trace;
+  if (!trace || typeof trace !== 'object') return;
+  for (const entry of Object.values(trace)) {
+    if (!entry || entry.status !== 'error') continue;
+    let lineFromStack: number | undefined;
+    if (typeof entry.stack === 'string') {
+      const mapped = remapVmText(entry.stack, index);
+      entry.stack = mapped.text;
+      lineFromStack = mapped.lineNumber;
+    }
+    if (typeof entry.message === 'string') {
+      const mapped = remapVmText(entry.message, index);
+      entry.message =
+        mapped.lineNumber === undefined && lineFromStack !== undefined
+          ? `${mapped.text} (line ${lineFromStack})`
+          : mapped.text;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS prelude injected right after Nucleation's SCRIPT_PRELUDE
+// ---------------------------------------------------------------------------
+
 const FLOW_SCRIPT_PRELUDE = `
 function __hydrateValue(v) {
   if (v === null || v === undefined || typeof v !== "object") return v;
@@ -65,7 +202,9 @@ function __isDomainInstance(v) {
     v instanceof Field ||
     v instanceof Material ||
     v instanceof Palette ||
-    v instanceof Sim
+    v instanceof Sim ||
+    v instanceof Image ||
+    v instanceof McfunctionBuilder
   );
 }
 
@@ -225,6 +364,173 @@ const Blocks = {
   palette: (choice) => new Palette(__flow.blocksPalette(choice)),
   pixelArt: (image, palette, opts) => new Build(__flow.blocksPixelArt(image, palette instanceof Palette ? palette.id : palette, opts)),
 };
+const Bytes = {
+  fromBase64: (b64) => __flow.bytesFromBase64(String(b64 ?? "")),
+  toBase64: (bytes) => __flow.bytesToBase64(bytes),
+  fromUtf8: (text) => __flow.bytesFromUtf8(String(text ?? "")),
+  toUtf8: (bytes) => __flow.bytesToUtf8(bytes),
+  fromHex: (hex) => {
+    const clean = String(hex ?? "").replace(/[^0-9a-fA-F]/g, "");
+    const out = new Uint8Array(Math.floor(clean.length / 2));
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  },
+  toHex: (bytes) => {
+    const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes ?? []);
+    let out = "";
+    for (let i = 0; i < arr.length; i++) out += arr[i].toString(16).padStart(2, "0");
+    return out;
+  },
+  concat: (...chunks) => {
+    let total = 0;
+    const list = chunks.map((c) => (c instanceof Uint8Array ? c : Uint8Array.from(c ?? [])));
+    for (const c of list) total += c.length;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of list) { out.set(c, offset); offset += c.length; }
+    return out;
+  },
+};
+const Schemati = {
+  searchSchematics: (opts) => __flow.schematiSearch(opts ?? {}),
+  async getSchematic(idOrSlug, opts) {
+    const id = await __flow.schematiGetSchematic(String(idOrSlug), opts ?? {});
+    return new Build(id);
+  },
+  getSchematicData: (idOrSlug, opts) => __flow.schematiGetSchematicData(String(idOrSlug), opts ?? {}),
+  getTags: () => __flow.schematiGetTags(),
+  uploadSchematic(schematic, opts) {
+    const payload = schematic instanceof Build ? { __buildId: schematic.id } : schematic;
+    return __flow.schematiUploadSchematic(payload, opts ?? {});
+  },
+  async loadSchematic(idOrSlug) {
+    const res = await __flow.schematiLoadSchematic(String(idOrSlug));
+    return { schematic: new Build(res.schematicId), name: res.name };
+  },
+  displayId: (item) => (item && (item.shortId || item.id)) ? String(item.shortId || item.id) : "",
+};
+const __IMAGE_PALETTES = {
+  grayscale: [[0, 0, 0, 0], [1, 255, 255, 255]],
+  viridis: [[0, 68, 1, 84], [0.25, 59, 82, 139], [0.5, 33, 145, 140], [0.75, 94, 201, 98], [1, 253, 231, 37]],
+  terrain: [[0, 18, 49, 89], [0.35, 60, 110, 160], [0.45, 194, 178, 128], [0.6, 76, 140, 74], [0.8, 110, 95, 80], [1, 245, 245, 245]],
+  magma: [[0, 0, 0, 4], [0.33, 87, 16, 110], [0.66, 222, 73, 104], [1, 252, 253, 191]],
+};
+function __samplePalette(stops, t) {
+  const c = Math.max(0, Math.min(1, t));
+  for (let i = 1; i < stops.length; i++) {
+    if (c <= stops[i][0]) {
+      const [t0, r0, g0, b0] = stops[i - 1];
+      const [t1, r1, g1, b1] = stops[i];
+      const f = t1 === t0 ? 0 : (c - t0) / (t1 - t0);
+      return [Math.round(r0 + (r1 - r0) * f), Math.round(g0 + (g1 - g0) * f), Math.round(b0 + (b1 - b0) * f)];
+    }
+  }
+  const last = stops[stops.length - 1];
+  return [last[1], last[2], last[3]];
+}
+class Image {
+  constructor(width, height, data) {
+    this.width = width | 0;
+    this.height = height | 0;
+    this.data = data instanceof Uint8Array ? data : new Uint8Array(this.width * this.height * 4);
+  }
+  static create(width, height) { return new Image(width, height); }
+  static blank(width = 1, height = 1) { return new Image(Math.max(1, width), Math.max(1, height)); }
+  static palettes() { return Object.keys(__IMAGE_PALETTES); }
+  static ramp(stops, t) {
+    if (!stops || stops.length === 0) return [0, 0, 0];
+    if (stops.length === 1) return stops[0];
+    const c = Math.max(0, Math.min(1, t));
+    const s = c * (stops.length - 1);
+    const i = Math.min(stops.length - 2, Math.floor(s));
+    const f = s - i;
+    const a = stops[i], b = stops[i + 1];
+    return [Math.round(a[0] + (b[0] - a[0]) * f), Math.round(a[1] + (b[1] - a[1]) * f), Math.round(a[2] + (b[2] - a[2]) * f)];
+  }
+  static fromField(field, palette = "viridis", options = {}) {
+    if (field instanceof Grid) {
+      const rgba = __flow.gridToRgba(field.id, String(palette || "viridis"));
+      return new Image(field.width, field.height, rgba);
+    }
+    const h = Array.isArray(field) ? field.length : 0;
+    const w = h > 0 && Array.isArray(field[0]) ? field[0].length : 0;
+    if (w === 0 || h === 0) return Image.blank();
+    let lo = Infinity, hi = -Infinity;
+    if (options.normalize !== false) {
+      for (let z = 0; z < h; z++) for (let x = 0; x < w; x++) {
+        const v = field[z][x];
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    } else { lo = 0; hi = 1; }
+    const span = hi === lo ? 1 : hi - lo;
+    const stops = __IMAGE_PALETTES[palette] || __IMAGE_PALETTES.viridis;
+    const img = new Image(w, h);
+    for (let z = 0; z < h; z++) {
+      for (let x = 0; x < w; x++) {
+        const [r, g, b] = __samplePalette(stops, (field[z][x] - lo) / span);
+        img.setPixel(x, z, r, g, b, 255);
+      }
+    }
+    return img;
+  }
+  setPixel(x, y, r, g, b, a = 255) {
+    if (x < 0 || y < 0 || x >= this.width || y >= this.height) return this;
+    const i = (y * this.width + x) * 4;
+    this.data[i] = r & 255; this.data[i + 1] = g & 255; this.data[i + 2] = b & 255; this.data[i + 3] = a & 255;
+    return this;
+  }
+  getPixel(x, y) {
+    if (x < 0 || y < 0 || x >= this.width || y >= this.height) return [0, 0, 0, 0];
+    const i = (y * this.width + x) * 4;
+    return [this.data[i], this.data[i + 1], this.data[i + 2], this.data[i + 3]];
+  }
+  fill(r, g, b, a = 255) {
+    for (let i = 0; i < this.data.length; i += 4) {
+      this.data[i] = r & 255; this.data[i + 1] = g & 255; this.data[i + 2] = b & 255; this.data[i + 3] = a & 255;
+    }
+    return this;
+  }
+}
+function __mcXyz(pos) { return Array.isArray(pos) ? pos : [pos.x, pos.y, pos.z]; }
+function __snbt(v) {
+  if (Array.isArray(v)) return "[" + v.map(__snbt).join(",") + "]";
+  if (v && typeof v === "object") return "{" + Object.entries(v).map(([k, val]) => k + ":" + __snbt(val)).join(",") + "}";
+  if (typeof v === "number") return Number.isInteger(v) ? String(v) : v + "f";
+  return '"' + String(v).replace(/"/g, '\\\\"') + '"';
+}
+class McfunctionBuilder {
+  constructor() { this._lines = []; }
+  comment(text) { this._lines.push("# " + String(text)); return this; }
+  raw(cmd) { this._lines.push(String(cmd)); return this; }
+  setblock(pos, block, relative = true) {
+    const [x, y, z] = __mcXyz(pos);
+    const p = relative ? ("~" + x + " ~" + y + " ~" + z) : (x + " " + y + " " + z);
+    this._lines.push("setblock " + p + " " + __normalizeBlock(block));
+    return this;
+  }
+  fill(from, to, block, relative = true) {
+    const [x1, y1, z1] = __mcXyz(from);
+    const [x2, y2, z2] = __mcXyz(to);
+    const fmt = (x, y, z) => (relative ? ("~" + x + " ~" + y + " ~" + z) : (x + " " + y + " " + z));
+    this._lines.push("fill " + fmt(x1, y1, z1) + " " + fmt(x2, y2, z2) + " " + __normalizeBlock(block));
+    return this;
+  }
+  summonBlockDisplay(pos, block, scale = 0.1, tag) {
+    const [x, y, z] = __mcXyz(pos);
+    const nbt = {
+      block_state: { Name: __normalizeBlock(block) },
+      transformation: { left_rotation: [0, 0, 0, 1], right_rotation: [0, 0, 0, 1], translation: [x, y, z], scale: [scale, scale, scale] },
+    };
+    if (tag) nbt.Tags = [tag];
+    this._lines.push("summon block_display ~ ~ ~ " + __snbt(nbt));
+    return this;
+  }
+  killTagged(tag) { this._lines.push("kill @e[tag=" + String(tag) + "]"); return this; }
+  size() { return this._lines.length; }
+  toString() { return this._lines.join("\\n") + "\\n"; }
+}
+const Mcfunction = { builder: () => new McfunctionBuilder() };
 const __hostNow = () => __flow.now();
 const globalThis = Object.freeze({
   Math,
@@ -337,6 +643,22 @@ function rehydrateOutputsFromVm(
     if (session.sims.has(id)) return session.getSim(id);
     if (session.palettes.has(id)) return session.getPalette(id);
   }
+  // McfunctionBuilder returned directly as `{ _lines: [...] }` -> string
+  if (keys.length === 1 && keys[0] === '_lines' && Array.isArray(obj._lines)) {
+    return (obj._lines as string[]).join('\n') + '\n';
+  }
+  // Image returned as `{ width, height, data: Uint8Array }` -> normalize to Uint8ClampedArray for viewers
+  if (
+    typeof obj.width === 'number' &&
+    typeof obj.height === 'number' &&
+    obj.data instanceof Uint8Array
+  ) {
+    return {
+      width: obj.width,
+      height: obj.height,
+      data: new Uint8ClampedArray(obj.data.buffer, obj.data.byteOffset, obj.data.byteLength),
+    };
+  }
 
   if (Array.isArray(value)) {
     return value.map((item) => rehydrateOutputsFromVm(item, session, depth + 1));
@@ -351,7 +673,7 @@ function rehydrateOutputsFromVm(
 
 /**
  * Execute compiled JS block/flow code inside a confined Psychoscript VM backed by
- * Nucleation WASM (`nucleation/script`) and optional host providers (`Blocks`, `Progress`, `Logger`).
+ * Nucleation WASM (`nucleation/script`) and optional host providers (`Blocks`, `Schemati`, `Progress`, `Logger`).
  */
 export async function executeInPsychoscript(
   functionCode: string,
@@ -380,6 +702,7 @@ export async function executeInPsychoscript(
     | { report?: (pct: number, msg?: string) => void }
     | undefined;
   const blocksHost = contextProviders.Blocks as Record<string, any> | undefined;
+  const schematiHost = contextProviders.Schemati as Record<string, any> | undefined;
 
   const { __nuc } = buildPsychoscriptGlobals(session, Host as any, { onAsk: options.onAsk });
 
@@ -387,6 +710,9 @@ export async function executeInPsychoscript(
     typeof contextProviders.__hostNow === 'function'
       ? (contextProviders.__hostNow as () => number)
       : () => performance.now();
+
+  const textEncoder = new TextEncoder();
+  const textDecoder = new TextDecoder();
 
   const __flow = {
     getInputs: Host.fn(() => vmInputs),
@@ -410,6 +736,111 @@ export async function executeInPsychoscript(
       else (logger?.info ?? logger?.log)?.(msg);
       return true;
     }),
+    bytesFromBase64: Host.fn(([b64]) => base64ToBytes(String(b64 ?? ''))),
+    bytesToBase64: Host.fn(([bytes]) => {
+      const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
+      return bytesToBase64(arr);
+    }),
+    bytesFromUtf8: Host.fn(([text]) => textEncoder.encode(String(text ?? ''))),
+    bytesToUtf8: Host.fn(([bytes]) => {
+      const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
+      return textDecoder.decode(arr);
+    }),
+    gridToRgba: Host.fn(([gridId, paletteName]) => {
+      const grid = session.getGrid(String(gridId)) as {
+        width(): number;
+        height(): number;
+        copyRgbaInto(buf: Uint8Array, colormap: unknown): number;
+      };
+      const cm = nuc?.GridColormap;
+      const p = String(paletteName ?? 'viridis').toLowerCase();
+      const colormap =
+        p === 'terrain'
+          ? cm?.Terrain
+          : p === 'grayscale' || p === 'gray'
+            ? cm?.Grayscale
+            : p === 'magma' || p === 'heat'
+              ? cm?.Heat
+              : cm?.Viridis;
+      const buf = new Uint8Array(grid.width() * grid.height() * 4);
+      grid.copyRgbaInto(buf, colormap ?? cm?.Viridis);
+      return buf;
+    }),
+    schematiSearch: Host.fn(
+      async ([opts]) => {
+        if (!schematiHost?.searchSchematics) {
+          throw Host.fail('Unavailable', 'Schemati.searchSchematics is not available in this environment');
+        }
+        return await schematiHost.searchSchematics(opts ?? {});
+      },
+      { type: 'async' },
+    ),
+    schematiGetSchematic: Host.fn(
+      async ([idOrSlug, opts]) => {
+        if (!schematiHost?.getSchematicData) {
+          throw Host.fail('Unavailable', 'Schemati.getSchematic is not available in this environment');
+        }
+        if (!nuc?.Schematic) throw Host.fail('Unavailable', 'Nucleation WASM is not loaded');
+        const { data, format } = await schematiHost.getSchematicData(String(idOrSlug), opts ?? {});
+        const native =
+          format === 'litematic'
+            ? nuc.Schematic.fromLitematic(data)
+            : nuc.Schematic.fromData(data);
+        return session.registerSchematic(native);
+      },
+      { type: 'async' },
+    ),
+    schematiGetSchematicData: Host.fn(
+      async ([idOrSlug, opts]) => {
+        if (!schematiHost?.getSchematicData) {
+          throw Host.fail('Unavailable', 'Schemati.getSchematicData is not available in this environment');
+        }
+        return await schematiHost.getSchematicData(String(idOrSlug), opts ?? {});
+      },
+      { type: 'async' },
+    ),
+    schematiGetTags: Host.fn(
+      async () => {
+        if (!schematiHost?.getTags) {
+          throw Host.fail('Unavailable', 'Schemati.getTags is not available in this environment');
+        }
+        return await schematiHost.getTags();
+      },
+      { type: 'async' },
+    ),
+    schematiUploadSchematic: Host.fn(
+      async ([payload, opts]) => {
+        if (!schematiHost?.uploadSchematic) {
+          throw Host.fail('Unavailable', 'Schemati.uploadSchematic is not available in this environment');
+        }
+        let target: unknown = payload;
+        if (payload && typeof payload === 'object' && typeof (payload as { __buildId?: string }).__buildId === 'string') {
+          const native = session.getSchematic((payload as { __buildId: string }).__buildId) as { toSchematicB64(): string };
+          const bytes = base64ToBytes(native.toSchematicB64());
+          target = { data: bytes };
+        }
+        return await schematiHost.uploadSchematic(target, opts ?? {});
+      },
+      { type: 'async' },
+    ),
+    schematiLoadSchematic: Host.fn(
+      async ([idOrSlug]) => {
+        if (!schematiHost?.getSchematicData) {
+          throw Host.fail('Unavailable', 'Schemati.loadSchematic is not available in this environment');
+        }
+        if (!nuc?.Schematic) throw Host.fail('Unavailable', 'Nucleation WASM is not loaded');
+        const { data, format, metadata } = await schematiHost.getSchematicData(String(idOrSlug));
+        const native =
+          format === 'litematic'
+            ? nuc.Schematic.fromLitematic(data)
+            : nuc.Schematic.fromData(data);
+        return {
+          schematicId: session.registerSchematic(native),
+          name: metadata?.name ?? String(idOrSlug),
+        };
+      },
+      { type: 'async' },
+    ),
     blocksImage: Host.fn(
       async ([file, width]) => {
         if (!blocksHost?.image) throw Host.fail('Unavailable', 'Blocks.image is not available in this environment');
@@ -486,6 +917,7 @@ export async function executeInPsychoscript(
 
   // Assemble the confined program: Nucleation prelude + Flow prelude + compiled block/flow runner.
   const fullProgram = `${SCRIPT_PRELUDE}\n${FLOW_SCRIPT_PRELUDE}\nconst __entry = ${functionCode};\nconst __hydrated = __hydrateValue(__flow.getInputs());\nreturn await __entry(__hydrated);\n`;
+  const lineIndex = buildLineSpanIndex(fullProgram);
 
   const prog = runtime.program(fullProgram);
   const outcome = (await prog.run({ signal: options.signal })) as any;
@@ -506,14 +938,24 @@ export async function executeInPsychoscript(
 
   if (!outcome?.ok) {
     const errObj = outcome?.error as { message?: string; name?: string; stack?: string } | undefined;
-    const msg = errObj?.message || String(outcome?.error ?? 'Psychoscript execution failed');
-    const err = new Error(msg);
+    const rawMsg = errObj?.message || String(outcome?.error ?? 'Psychoscript execution failed');
+    const mappedMsg = remapVmText(rawMsg, lineIndex);
+    const mappedStack = errObj?.stack ? remapVmText(errObj.stack, lineIndex) : undefined;
+    const err = new Error(mappedMsg.text) as Error & { nodeId?: string; label?: string; lineNumber?: number };
     if (errObj?.name) err.name = errObj.name;
-    if (errObj?.stack) err.stack = errObj.stack;
+    if (mappedStack?.text) err.stack = mappedStack.text;
+    const hitNodeId = mappedMsg.nodeId ?? mappedStack?.nodeId;
+    const hitLabel = mappedMsg.label ?? mappedStack?.label;
+    const hitLine = mappedMsg.lineNumber ?? mappedStack?.lineNumber;
+    if (hitNodeId) err.nodeId = hitNodeId;
+    if (hitLabel) err.label = hitLabel;
+    if (hitLine) err.lineNumber = hitLine;
     throw err;
   }
 
-  return rehydrateOutputsFromVm(outcome.value, session);
+  const rehydrated = rehydrateOutputsFromVm(outcome.value, session);
+  remapTraceErrors(rehydrated, lineIndex);
+  return rehydrated;
 }
 
 export { normalizeBlockId };

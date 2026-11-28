@@ -94,13 +94,14 @@ export class SynthaseService {
         executionTime,
       };
     } catch (error) {
-      const err = error as Error;
+      const err = error as Error & { nodeId?: string; label?: string };
       return {
         success: false,
         error: {
           message: err.message,
           type: err.name || 'ScriptExecutionError',
           stack: err.stack,
+          ...(err.nodeId ? { nodeId: err.nodeId } : {}),
         },
       };
     }

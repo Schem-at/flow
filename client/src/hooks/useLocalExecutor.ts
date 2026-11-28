@@ -39,7 +39,7 @@ export function getSharedWorkerClient(): WorkerClient {
 
 // Pre-warm the Web Worker & Nucleation WASM as soon as the module loads in the browser
 // so it is already READY by the time the user hits Run or drags a slider.
-if (typeof window !== 'undefined' && typeof Worker !== 'undefined') {
+if (typeof window !== 'undefined' && typeof globalThis.Worker === 'function') {
   getSharedWorkerClient();
 }
 

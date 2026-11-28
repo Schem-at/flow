@@ -855,7 +855,13 @@ export function Editor() {
             nodeId,
             'error',
             undefined,
-            createSimpleError(entry.message || 'Execution error')
+            parseExecutionError(
+              {
+                message: entry.message || 'Execution error',
+                stack: (entry as { stack?: string }).stack,
+              },
+              typeof node.data?.code === 'string' ? node.data.code : undefined
+            )
           );
           continue;
         }
