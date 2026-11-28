@@ -1,0 +1,46 @@
+{
+  "name": "@flow/runtime",
+  "version": "0.1.0",
+  "description": "Portable, zero-UI runtime bundle and CLI runner for Flow graphs (.flow / .json)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "flow-run": "dist/flow-cli.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    },
+    "./bundle": {
+      "import": "./dist/flow-runtime.bundle.mjs"
+    }
+  },
+  "scripts": {
+    "build": "bun scripts/build.mjs",
+    "test": "vitest run",
+    "type-check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@flow/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "nucleation": "workspace:*"
+  },
+  "peerDependenciesMeta": {
+    "nucleation": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.31",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

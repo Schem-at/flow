@@ -364,6 +364,17 @@ let cachedSchematicClass: SchematicClass | null = null;
 let cachedModule: NucleationModule | null = null;
 
 /**
+ * Explicitly register an already-imported `nucleation` module (e.g. from a
+ * custom path or standalone CLI runtime bundle) so `initializeSchematicProvider`
+ * and `PsychoscriptRuntime` use it without dynamic package resolution.
+ */
+export function setNucleationModule(mod: NucleationModule): SchematicClass {
+  cachedModule = mod;
+  cachedSchematicClass = buildCompatSchematic(mod);
+  return cachedSchematicClass;
+}
+
+/**
  * Asynchronously initializes the nucleation library and returns the compat
  * `Schematic` class. The wasm is instantiated by the package itself on first
  * import (top-level await).

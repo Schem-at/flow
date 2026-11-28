@@ -219,6 +219,8 @@ export {
   Vec3,
   VectorUtils,
   initializeSchematicProvider,
+  setNucleationModule,
+  loadedNucleationModule,
   SchematicUtils,
   Pathfinding,
   MESSAGE_TYPES,

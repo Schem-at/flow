@@ -14,6 +14,8 @@ export {
 } from './vector.js';
 export { 
   initializeSchematicProvider, 
+  setNucleationModule,
+  loadedNucleationModule,
   schematicDataToWrapper,
   processInputSchematics,
   SchematicUtils,

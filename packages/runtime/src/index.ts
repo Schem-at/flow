@@ -1,0 +1,554 @@
+/**
+ * @flow/runtime — Portable, zero-UI, isomorphic runtime for Flow graphs.
+ *
+ * Runs Flow v1/v2 `.json` graphs and `.flow` ZIP bundles identically in:
+ *   - Browser / Web Workers
+ *   - Node.js / Bun
+ *   - The standalone `flow-run` and `nucleation flow` CLIs
+ *
+ * Uses `@flow/core`'s folding compiler (`compileFlow` + `migrateFlowToV2`),
+ * Psychoscript bytecode VM + CoW schematic handles (`executeInPsychoscript`),
+ * and unified zero-Base64 wire/bundle codecs.
+ */
+
+import {
+  compileBlock,
+  compileFlow,
+  createLogger,
+  createZipArchive,
+  encodeGridBytes,
+  encodePng,
+  executeInPsychoscript,
+  exportSchematicBytes,
+  extractScriptContract,
+  extractWireMeta,
+  getToolInputContract,
+  initializeSchematicProvider,
+  isSimpleScriptSource,
+  loadedNucleationModule,
+  migrateFlowToV2,
+  packFlowBundle,
+  setNucleationModule,
+  unpackFlowBundle,
+  type CompiledFlow,
+  type ContextProviders,
+  type ExportFormat,
+  type FlowLike,
+  type LogEntry,
+  type NodeTraceEntry,
+  type SchematicExportFormat,
+  type ZipEntryInput,
+} from '@flow/core';
+
+export {
+  compileFlow,
+  migrateFlowToV2,
+  packFlowBundle,
+  unpackFlowBundle,
+  exportSchematicBytes,
+  setNucleationModule,
+  loadedNucleationModule,
+  type FlowLike,
+  type CompiledFlow,
+  type ExportFormat,
+  type SchematicExportFormat,
+  type NodeTraceEntry,
+  type LogEntry,
+};
+
+export interface FlowInputPortInfo {
+  id: string;
+  name: string;
+  type: string;
+  defaultValue: unknown;
+  required: boolean;
+}
+
+export interface FlowOutputPortInfo {
+  id: string;
+  name: string;
+  kind: 'output' | 'export';
+  format?: string;
+}
+
+export interface FlowAssetInfo {
+  id: string;
+  label: string;
+  kind: string;
+  filename?: string;
+}
+
+export interface FlowInspection {
+  name: string;
+  description?: string;
+  schemaVersion: number;
+  nodeCount: number;
+  edgeCount: number;
+  nodeTypes: Record<string, number>;
+  inputs: FlowInputPortInfo[];
+  outputs: FlowOutputPortInfo[];
+  assets: FlowAssetInfo[];
+}
+
+export interface RunFlowOptions {
+  /** Input overrides keyed by input node name, label, or id. */
+  inputs?: Record<string, unknown>;
+  /** Execution timeout in milliseconds (default 30_000). */
+  timeout?: number;
+  /** Optional abort signal. */
+  signal?: AbortSignal;
+  /** Record per-node execution trace & timings (default false for peak speed). */
+  trace?: boolean;
+  /** Reuse worker-resident per-node memo cache across runs (default true). */
+  useNodeCache?: boolean;
+  /** Pre-loaded `nucleation` WASM module (optional; auto-loaded if omitted). */
+  nucleation?: unknown;
+  /** Additional host context providers. */
+  providers?: ContextProviders;
+  /** Optional log sink. */
+  onLog?: (entry: LogEntry) => void;
+  /** Optional progress sink. */
+  onProgress?: (progress: { percent: number; message?: string }) => void;
+}
+
+export interface SerializedOutput {
+  bytes: Uint8Array;
+  filename: string;
+  format: string;
+  mimeType: string;
+}
+
+export interface FlowRunStats {
+  compileMs: number;
+  runMs: number;
+  totalMs: number;
+  nodeCount: number;
+  hash: string;
+}
+
+export interface FlowRunResult {
+  flow: FlowLike;
+  outputs: Record<string, unknown>;
+  primaryKey: string | null;
+  primaryOutput: unknown;
+  trace?: Record<string, NodeTraceEntry>;
+  logs: LogEntry[];
+  stats: FlowRunStats;
+}
+
+const SCHEMATIC_FORMATS = new Set<string>(['schem', 'litematic', 'mcstructure', 'snapshot']);
+
+/** Returns true if `bytes` starts with the PKZIP local file header (`PK\x03\x04`). */
+export function isFlowZipBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  );
+}
+
+/**
+ * Parse any Flow input (`.flow` ZIP bytes, UTF-8 JSON bytes/string, or Flow object)
+ * and normalize it to canonical Flow v2 via `migrateFlowToV2`.
+ */
+export function parseFlowInput(source: FlowLike | string | Uint8Array): FlowLike {
+  let raw: unknown;
+  if (source instanceof Uint8Array) {
+    if (isFlowZipBytes(source)) {
+      raw = unpackFlowBundle(source);
+    } else {
+      const text = new TextDecoder().decode(source);
+      raw = JSON.parse(text);
+    }
+  } else if (typeof source === 'string') {
+    raw = JSON.parse(source);
+  } else {
+    raw = source;
+  }
+
+  if (!raw || typeof raw !== 'object' || !Array.isArray((raw as FlowLike).nodes)) {
+    throw new Error('Invalid flow document: expected an object with a `nodes` array');
+  }
+  const normalized = {
+    ...(raw as Record<string, unknown>),
+    nodes: (raw as FlowLike).nodes,
+    edges: Array.isArray((raw as FlowLike).edges) ? (raw as FlowLike).edges : [],
+  } as FlowLike & { metadata?: Record<string, unknown> };
+
+  const migrated = migrateFlowToV2(normalized) as FlowLike;
+  // Auto-derive missing contracts for hand-authored SimpleScript code/script
+  // nodes so CLI/headless callers don't need the editor to pre-parse them.
+  for (const node of migrated.nodes) {
+    if (
+      (node.type === 'code' || node.type === 'script') &&
+      typeof node.data?.code === 'string' &&
+      !node.data.contract &&
+      isSimpleScriptSource(node.data.code)
+    ) {
+      try {
+        const extracted = extractScriptContract(node.data.code);
+        node.data = { ...node.data, contract: extracted.contract };
+      } catch {
+        // Let compileFlow surface any detailed syntax/contract error downstream.
+      }
+    }
+  }
+  return migrated;
+}
+
+/** Inspect a Flow graph or `.flow` bundle without executing it. */
+export function inspectFlow(source: FlowLike | string | Uint8Array): FlowInspection {
+  const flow = parseFlowInput(source) as FlowLike & {
+    name?: string;
+    description?: string;
+    metadata?: { name?: string; description?: string; schemaVersion?: number };
+  };
+
+  const nodeTypes: Record<string, number> = {};
+  const outputs: FlowOutputPortInfo[] = [];
+  const assets: FlowAssetInfo[] = [];
+
+  for (const node of flow.nodes) {
+    nodeTypes[node.type] = (nodeTypes[node.type] ?? 0) + 1;
+    if (node.type === 'output' || node.type === 'file_output' || node.type === 'schematic_output') {
+      outputs.push({
+        id: node.id,
+        name: String(node.data?.label || node.data?.name || node.id),
+        kind: 'output',
+        format: typeof node.data?.format === 'string' ? node.data.format : undefined,
+      });
+    } else if (node.type === 'export') {
+      outputs.push({
+        id: node.id,
+        name: String(node.data?.filename || node.data?.label || node.id),
+        kind: 'export',
+        format: typeof node.data?.format === 'string' ? node.data.format : 'schem',
+      });
+    } else if (node.type === 'asset') {
+      assets.push({
+        id: node.id,
+        label: String(node.data?.label || node.id),
+        kind: String(node.data?.kind || 'bytes'),
+        filename: typeof node.data?.filename === 'string' ? node.data.filename : undefined,
+      });
+    }
+  }
+
+  const contractInputs = getToolInputContract(flow as any).fields;
+  const inputs: FlowInputPortInfo[] = contractInputs.map((field) => ({
+    id: field.node.id,
+    name: field.name,
+    type: String(field.type.kind),
+    defaultValue: field.default,
+    required: Boolean(field.presentation?.required),
+  }));
+
+  return {
+    name: flow.metadata?.name || flow.name || 'Untitled Flow',
+    description: flow.metadata?.description || flow.description,
+    schemaVersion: flow.metadata?.schemaVersion ?? 2,
+    nodeCount: flow.nodes.length,
+    edgeCount: flow.edges.length,
+    nodeTypes,
+    inputs,
+    outputs,
+    assets,
+  };
+}
+
+const SCHEMATIC_EXTENSIONS = new Set(['.schem', '.schematic', '.litematic', '.mcstructure', '.nbt', '.snapshot']);
+
+function isSchematicFilename(filename?: string): boolean {
+  if (!filename) return false;
+  const dot = filename.lastIndexOf('.');
+  return dot >= 0 && SCHEMATIC_EXTENSIONS.has(filename.slice(dot).toLowerCase());
+}
+
+function detectSchematicFormatFromFilename(filename?: string): 'schem' | 'litematic' {
+  if (filename && filename.toLowerCase().endsWith('.litematic')) return 'litematic';
+  return 'schem';
+}
+
+function normalizeOverrideValue(value: unknown, inputType?: string): unknown {
+  if (value instanceof Uint8Array && inputType === 'schematic') {
+    return { format: 'schem', data: value };
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    'data' in value &&
+    (value as { data: unknown }).data instanceof Uint8Array
+  ) {
+    const rec = value as { data: Uint8Array; filename?: string; format?: string };
+    if (!rec.format && (inputType === 'schematic' || isSchematicFilename(rec.filename))) {
+      return {
+        format: detectSchematicFormatFromFilename(rec.filename),
+        data: rec.data,
+        filename: rec.filename,
+      };
+    }
+  }
+  return value;
+}
+
+/**
+ * Compile and execute a Flow graph (`.flow` ZIP, JSON string, or Flow object)
+ * in a confined Psychoscript VM backed by Nucleation WASM.
+ */
+export async function runFlow(
+  source: FlowLike | string | Uint8Array,
+  options: RunFlowOptions = {},
+): Promise<FlowRunResult> {
+  const t0 = performance.now();
+
+  if (options.nucleation) {
+    setNucleationModule(options.nucleation as any);
+  } else if (!loadedNucleationModule()) {
+    try {
+      await initializeSchematicProvider();
+    } catch {
+      // Pure-JS flows without Nucleation ops can still run.
+    }
+  }
+
+  const flow = parseFlowInput(source);
+  const compiled = compileFlow(flow, { trace: options.trace ?? false });
+  const compiledBlock = compileBlock(compiled.source);
+  const tCompile = performance.now();
+
+  // Merge flow defaults with caller overrides (matching by contract name, label, or node id).
+  const mergedInputs: Record<string, unknown> = { ...compiled.inputs };
+  const inputContract = getToolInputContract(flow as any).fields;
+  const byName = new Map(inputContract.map((f) => [f.name, f]));
+  const byId = new Map(inputContract.map((f) => [f.node.id, f]));
+
+  if (options.inputs) {
+    for (const [key, rawVal] of Object.entries(options.inputs)) {
+      const field = byName.get(key) ?? byId.get(key);
+      const targetKey = field ? field.name : key;
+      mergedInputs[targetKey] = normalizeOverrideValue(rawVal, field?.type?.kind);
+    }
+  }
+
+  const logs: LogEntry[] = [];
+  const logger = createLogger((entry) => {
+    logs.push(entry);
+    options.onLog?.(entry);
+  });
+
+  const providers: ContextProviders = {
+    logger,
+    ...(options.onProgress
+      ? {
+          progress: {
+            report: (percent: number, message?: string) => options.onProgress?.({ percent, message }),
+          },
+        }
+      : {}),
+    ...(options.providers ?? {}),
+  };
+
+  const rawResult = await executeInPsychoscript(compiledBlock.functionCode, mergedInputs, providers, {
+    timeout: options.timeout ?? 30_000,
+    signal: options.signal,
+    useNodeCache: options.useNodeCache ?? true,
+  });
+  const tRun = performance.now();
+
+  let outputs: Record<string, unknown>;
+  let trace: Record<string, NodeTraceEntry> | undefined;
+
+  if (
+    options.trace &&
+    rawResult &&
+    typeof rawResult === 'object' &&
+    '__outputs' in (rawResult as Record<string, unknown>)
+  ) {
+    const traced = rawResult as { __outputs: Record<string, unknown>; __trace?: Record<string, NodeTraceEntry> };
+    outputs = traced.__outputs ?? {};
+    trace = traced.__trace;
+  } else if (rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)) {
+    outputs = rawResult as Record<string, unknown>;
+  } else {
+    outputs = { output: rawResult };
+  }
+
+  const outputKeys = Object.keys(outputs);
+  const primaryKey = outputKeys.length > 0 ? outputKeys[0] : null;
+  const primaryOutput = primaryKey !== null ? outputs[primaryKey] : undefined;
+
+  return {
+    flow,
+    outputs,
+    primaryKey,
+    primaryOutput,
+    trace,
+    logs,
+    stats: {
+      compileMs: Math.round((tCompile - t0) * 100) / 100,
+      runMs: Math.round((tRun - tCompile) * 100) / 100,
+      totalMs: Math.round((tRun - t0) * 100) / 100,
+      nodeCount: flow.nodes.length,
+      hash: compiled.hash,
+    },
+  };
+}
+
+function isExportEnvelope(
+  value: unknown,
+): value is { data: Uint8Array; filename?: string; format?: string } {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    (value as { data?: unknown }).data instanceof Uint8Array &&
+    ('format' in (value as object) || 'filename' in (value as object))
+  );
+}
+
+function isRgbaImage(value: unknown): value is { width: number; height: number; data: Uint8Array | Uint8ClampedArray } {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof (value as { width?: unknown }).width === 'number' &&
+    typeof (value as { height?: unknown }).height === 'number' &&
+    ((value as { data?: unknown }).data instanceof Uint8Array ||
+      (value as { data?: unknown }).data instanceof Uint8ClampedArray)
+  );
+}
+
+function isNativeSchematicLike(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const raw = (value as { native?: unknown }).native ?? value;
+  const obj = raw as Record<string, unknown>;
+  return (
+    typeof obj.toSchematicBytes === 'function' ||
+    typeof obj.toLitematicBytes === 'function' ||
+    typeof obj.toSchematic === 'function' ||
+    typeof obj.getBlock === 'function'
+  );
+}
+
+function isGrid2DLike(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  return typeof obj.width === 'number' && typeof obj.height === 'number' && typeof obj.palette === 'function';
+}
+
+function mimeForFormat(format: string): string {
+  switch (format) {
+    case 'png':
+      return 'image/png';
+    case 'json':
+      return 'application/json';
+    case 'txt':
+    case 'mcfunction':
+      return 'text/plain';
+    case 'zip':
+      return 'application/zip';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+/**
+ * Serialize any Flow output value (native Schematic, Grid2D, RGBA Image, Export envelope,
+ * Uint8Array, string, JSON object, or multi-file map) to bytes + filename.
+ */
+export function serializeOutput(
+  value: unknown,
+  format?: ExportFormat | 'ngrd' | 'bin',
+  baseName = 'output',
+): SerializedOutput {
+  const safeBase = baseName.replace(/\.[^.]+$/, '') || 'output';
+
+  // Already encoded by an `export` node
+  if (isExportEnvelope(value) && (!format || format === value.format)) {
+    const fmt = value.format || format || 'bin';
+    const filename = value.filename || `${safeBase}.${fmt}`;
+    return { bytes: value.data, filename, format: fmt, mimeType: mimeForFormat(fmt) };
+  }
+
+  // Native Schematic (or SchematicWrapper)
+  if (isNativeSchematicLike(value)) {
+    const raw = (value as { native?: unknown }).native ?? value;
+    const fmt = (format && SCHEMATIC_FORMATS.has(format) ? format : 'schem') as SchematicExportFormat;
+    const bytes = exportSchematicBytes(raw, fmt);
+    return { bytes, filename: `${safeBase}.${fmt}`, format: fmt, mimeType: mimeForFormat(fmt) };
+  }
+
+  // Native Grid2D
+  if (isGrid2DLike(value)) {
+    const bytes = encodeGridBytes(value as any);
+    return { bytes, filename: `${safeBase}.ngrd`, format: 'ngrd', mimeType: 'application/octet-stream' };
+  }
+
+  // RGBA image object
+  if (isRgbaImage(value)) {
+    const rgba =
+      value.data instanceof Uint8Array
+        ? value.data
+        : new Uint8Array(value.data.buffer, value.data.byteOffset, value.data.byteLength);
+    const bytes = encodePng(value.width, value.height, rgba);
+    return { bytes, filename: `${safeBase}.png`, format: 'png', mimeType: 'image/png' };
+  }
+
+  // Raw bytes
+  if (value instanceof Uint8Array) {
+    const fmt = format || 'bin';
+    return { bytes: value, filename: `${safeBase}.${fmt}`, format: fmt, mimeType: mimeForFormat(fmt) };
+  }
+
+  // Multi-file zip map
+  if (format === 'zip' && value && typeof value === 'object' && !Array.isArray(value)) {
+    const entries: ZipEntryInput[] = [];
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const encoded = serializeOutput(v, undefined, k);
+      entries.push({ name: k.includes('.') ? k : encoded.filename, bytes: encoded.bytes });
+    }
+    const bytes = createZipArchive(entries);
+    return { bytes, filename: `${safeBase}.zip`, format: 'zip', mimeType: 'application/zip' };
+  }
+
+  // String
+  if (typeof value === 'string') {
+    const fmt = format === 'mcfunction' ? 'mcfunction' : format || 'txt';
+    return {
+      bytes: new TextEncoder().encode(value),
+      filename: `${safeBase}.${fmt}`,
+      format: fmt,
+      mimeType: mimeForFormat(fmt),
+    };
+  }
+
+  // Fallback JSON
+  const fmt = format || 'json';
+  const jsonText = JSON.stringify(value, (_k, v) => (v instanceof Uint8Array ? `<Uint8Array ${v.byteLength}B>` : v), 2);
+  return {
+    bytes: new TextEncoder().encode(jsonText + '\n'),
+    filename: `${safeBase}.${fmt}`,
+    format: fmt,
+    mimeType: mimeForFormat(fmt),
+  };
+}
+
+/** Produce a lightweight JSON-safe summary of all outputs (no huge buffers). */
+export function summarizeOutputs(outputs: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(outputs)) {
+    if (isExportEnvelope(v)) {
+      out[k] = {
+        kind: 'file',
+        filename: v.filename,
+        format: v.format,
+        byteLength: v.data.byteLength,
+      };
+    } else if (isNativeSchematicLike(v) || isGrid2DLike(v) || isRgbaImage(v) || v instanceof Uint8Array) {
+      out[k] = extractWireMeta(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
