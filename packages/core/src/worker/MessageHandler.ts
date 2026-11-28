@@ -90,6 +90,8 @@ export class MessageHandler {
   private synthaseService: SynthaseService | null = null;
   private isInitialized = false;
   private currentExecution: { cancelled: boolean } | null = null;
+  /** Handles emitted by the previous folded run, released once superseded so huge WASM schematics never leak. */
+  private lastRunHandleIds = new Set<string>();
   private postMessage: (message: WorkerMessage, transfer?: Transferable[]) => void;
   private postProgress: (message: string, percent?: number, data?: unknown) => void;
 
@@ -190,6 +192,7 @@ export class MessageHandler {
     }
 
     clearNodeMemoCache();
+    this.lastRunHandleIds.clear();
 
     try {
       const contextProviders = await createContextProviders({
@@ -305,13 +308,36 @@ export class MessageHandler {
         //    `{ __outputs, __trace }` editor path relies on.
         //  - returnHandles=false: preserve the EXISTING behavior exactly —
         //    inline-serialize to transferable SchematicData (viewers read it).
+        const runHandleIds = new Set<string>();
         const result = returnHandles
-          ? (this.deepExtractSchematicHandles(executionResult.result) as
+          ? (this.deepExtractSchematicHandles(executionResult.result, 0, new WeakMap(), runHandleIds) as
               | Record<string, unknown>
               | undefined)
           : (this.deepSerializeSchematics(executionResult.result) as
               | Record<string, unknown>
               | undefined);
+
+        if (returnHandles) {
+          // Track top-level handles too, then release superseded handles from
+          // the previous run (unchanged CoW-cached schematics reuse their exact
+          // handle ID via WorkerDataStore identity dedup and stay alive).
+          if (schematicHandles) {
+            for (const hid of Object.values(schematicHandles)) runHandleIds.add(hid);
+          }
+          // Only release previous handles when this was a full trace run (multi-node
+          // folded execution replaces the whole canvas; single-node executions may
+          // still reference handles produced by sibling nodes).
+          const isFoldedTrace =
+            result && typeof result === 'object' && '__trace' in result && '__outputs' in result;
+          if (isFoldedTrace) {
+            for (const oldId of this.lastRunHandleIds) {
+              if (!runHandleIds.has(oldId)) {
+                workerDataStore.release(oldId);
+              }
+            }
+            this.lastRunHandleIds = runHandleIds;
+          }
+        }
 
         return {
           success: true,
@@ -404,7 +430,8 @@ export class MessageHandler {
   private deepExtractSchematicHandles(
     value: unknown,
     depth = 0,
-    memo: WeakMap<object, unknown> = new WeakMap()
+    memo: WeakMap<object, unknown> = new WeakMap(),
+    collectedIds?: Set<string>
   ): unknown {
     if (depth > 16 || value === null || typeof value !== 'object') return value;
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
@@ -414,6 +441,7 @@ export class MessageHandler {
     const nativeType = nativeValueType(value);
     if (nativeType && nativeType !== 'Schematic') {
       const handle = workerDataStore.store(value, 'json', { pinned: true, metadata: { nativeType } });
+      collectedIds?.add(handle.id);
       memo.set(value, handle);
       return handle;
     }
@@ -424,7 +452,22 @@ export class MessageHandler {
           name: 'schematic',
           pinned: true, // keep resident so getData can resolve it post-message
         });
-        const ref = { _schematicHandle: handle.id };
+        collectedIds?.add(handle.id);
+        let meta: { blockCount?: number; dimensions?: [number, number, number] } | undefined;
+        if (isNativeSchematic(value)) {
+          try {
+            const blockCount = typeof value.blockCount === 'function' ? Number(value.blockCount()) : undefined;
+            let dimensions: [number, number, number] | undefined;
+            if (blockCount && blockCount > 0 && typeof value.boundingBoxJson === 'function') {
+              const [x0, y0, z0, x1, y1, z1] = JSON.parse(value.boundingBoxJson()) as number[];
+              dimensions = [x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1];
+            }
+            if (blockCount !== undefined) meta = { blockCount, ...(dimensions ? { dimensions } : {}) };
+          } catch {
+            /* lightweight metadata is best-effort */
+          }
+        }
+        const ref = meta ? { _schematicHandle: handle.id, _meta: meta } : { _schematicHandle: handle.id };
         memo.set(value, ref);
         return ref;
       } catch (error) {
@@ -444,7 +487,7 @@ export class MessageHandler {
     if (Array.isArray(value)) {
       const out: unknown[] = [];
       memo.set(value as object, out); // memoize BEFORE recursing → cycle-safe
-      for (const item of value) out.push(this.deepExtractSchematicHandles(item, depth + 1, memo));
+      for (const item of value) out.push(this.deepExtractSchematicHandles(item, depth + 1, memo, collectedIds));
       return out;
     }
 
@@ -455,7 +498,7 @@ export class MessageHandler {
       const out: Record<string, unknown> = {};
       memo.set(value as object, out); // memoize BEFORE recursing → cycle-safe
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-        out[key] = this.deepExtractSchematicHandles(item, depth + 1, memo);
+        out[key] = this.deepExtractSchematicHandles(item, depth + 1, memo, collectedIds);
       }
       return out;
     }

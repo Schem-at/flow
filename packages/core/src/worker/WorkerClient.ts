@@ -68,6 +68,9 @@ export class WorkerClient {
   private initPromise: Promise<void> | null = null;
   private execTail: Promise<void> | null = null;
   private workerFactory: (() => Worker) | null = null;
+  /** Client-side LRU cache of resolved `getData(handleId)` payloads (prevents Viewer + Download double-serialization). */
+  private dataCache = new Map<string, Promise<DataValue | null>>();
+  private static readonly MAX_DATA_CACHE = 16;
 
   constructor(options: WorkerClientOptions = {}) {
     this.config = { ...DEFAULT_WORKER_CONFIG, ...options };
@@ -430,10 +433,27 @@ export class WorkerClient {
    * Use sparingly - prefer getPreview for display purposes
    */
   async getData(handleId: string): Promise<DataValue | null> {
-    return (await this.sendMessage(MESSAGE_TYPES.GET_DATA, {
-      handleId,
-      options: { fullData: true },
-    })) as DataValue | null;
+    const cached = this.dataCache.get(handleId);
+    if (cached) {
+      this.dataCache.delete(handleId);
+      this.dataCache.set(handleId, cached);
+      return cached;
+    }
+    const pending = (
+      this.sendMessage(MESSAGE_TYPES.GET_DATA, {
+        handleId,
+        options: { fullData: true },
+      }) as Promise<DataValue | null>
+    ).catch((err) => {
+      if (this.dataCache.get(handleId) === pending) this.dataCache.delete(handleId);
+      throw err;
+    });
+    this.dataCache.set(handleId, pending);
+    if (this.dataCache.size > WorkerClient.MAX_DATA_CACHE) {
+      const oldest = this.dataCache.keys().next().value;
+      if (oldest !== undefined) this.dataCache.delete(oldest);
+    }
+    return pending;
   }
 
   /**
@@ -510,6 +530,7 @@ export class WorkerClient {
    * Release a data handle and free memory in worker
    */
   async releaseData(handleId: string): Promise<boolean> {
+    this.dataCache.delete(handleId);
     const result = (await this.sendMessage(MESSAGE_TYPES.RELEASE_DATA, {
       handleId,
     })) as { released: boolean };
@@ -564,6 +585,7 @@ export class WorkerClient {
    *   respawn failed (client left in ERROR state until createFromUrl/Blob).
    */
   private async killAndRespawn(reason: string): Promise<boolean> {
+    this.dataCache.clear();
     const oldWorker = this.worker;
     this.worker = null;
     this.initPromise = null;
@@ -698,6 +720,7 @@ export class WorkerClient {
    * Terminate the worker and clean up
    */
   destroy(): void {
+    this.dataCache.clear();
     this.eventListeners.clear();
 
     // Reject any in-flight messages so callers don't hang forever

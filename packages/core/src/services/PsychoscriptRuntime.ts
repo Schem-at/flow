@@ -83,22 +83,35 @@ interface NodeMemoEntry {
   inputSig: string;
   /** Stable content token propagated to downstream nodes so chained cache hits work. */
   contentToken: string;
-  /** Pristine host-side output (native Schematics are snapshot-cloned on store & lookup). */
+  /** Estimated block count across cached Schematics (for memory-bounded LRU eviction). */
+  blockCount: number;
+  /**
+   * Pristine host-side output. Native Schematics are shared via Copy-on-Write
+   * (`session.markSchematicShared` / `registerSchematic(..., { shared: true })`)
+   * so read-only downstream consumers pay 0 copy cost even for huge schematics,
+   * while any mutating call lazily clones once before writing.
+   */
   value: unknown;
 }
 
 const MAX_NODE_MEMO_ENTRIES = 48;
+/** Total resident block budget across memoized node outputs (~4M blocks). */
+const MAX_NODE_MEMO_BLOCKS = 4_000_000;
 const nodeMemoCache = new Map<string, NodeMemoEntry>();
+let nodeMemoTotalBlocks = 0;
 let nodeMemoCounter = 1;
 
 /** Clear all worker-resident cached node outputs (e.g. when switching flows or resetting a session). */
 export function clearNodeMemoCache(): void {
   nodeMemoCache.clear();
+  nodeMemoTotalBlocks = 0;
 }
 
-/** Fast Rust-to-Rust clone of a native Nucleation Schematic (zero base64/NBT round-trip). */
+/** Fast Rust-to-Rust clone of a native Nucleation Schematic (fallback when CoW isn't available). */
 function cloneNativeSchematic(src: any, nuc: any): unknown {
-  if (!nuc?.Schematic || !src) return src;
+  if (!src) return src;
+  if (typeof src.deepClone === 'function') return src.deepClone();
+  if (!nuc?.Schematic) return src;
   let name = '';
   try {
     name = src.name?.() ?? '';
@@ -114,7 +127,6 @@ function cloneNativeSchematic(src: any, nuc: any): unknown {
       return dst;
     }
   } catch {
-    // Fallback to binary round-trip if boundingBoxJson throws on an empty schematic
     try {
       const b64 = src.toSchematicB64?.();
       if (b64) return nuc.Schematic.fromData(base64ToBytes(b64));
@@ -125,22 +137,76 @@ function cloneNativeSchematic(src: any, nuc: any): unknown {
   return dst;
 }
 
-/** Deep-clone mutable native Schematics inside a host value tree so cache snapshots stay pristine. */
-function snapshotValueForCache(value: unknown, nuc: any, depth = 0): unknown {
+/** Estimate total blocks stored inside a host value tree for memory-bounded memo eviction. */
+function estimateValueBlocks(value: unknown, depth = 0, seen: WeakSet<object> = new WeakSet()): number {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return 0;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return 0;
+  if (seen.has(value as object)) return 0;
+  seen.add(value as object);
+  if (isNativeSchematic(value)) {
+    try {
+      return typeof value.blockCount === 'function' ? Math.max(0, Number(value.blockCount())) : 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (nativeValueType(value)) return 0;
+  let total = 0;
+  if (Array.isArray(value)) {
+    for (const item of value) total += estimateValueBlocks(item, depth + 1, seen);
+    return total;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      total += estimateValueBlocks(v, depth + 1, seen);
+    }
+  }
+  return total;
+}
+
+/** Mark every VM schematic handle inside `outputVal` as shared (Copy-on-Write) so downstream mutations detach lazily. */
+function markVmOutputSchematicsShared(
+  value: unknown,
+  session: any,
+  depth = 0,
+): void {
+  if (typeof session?.markSchematicShared !== 'function') return;
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return;
+  if (value instanceof Uint8Array) return;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length === 1 && keys[0] === 'id' && typeof obj.id === 'string') {
+    if (session.schematics?.has(obj.id)) {
+      session.markSchematicShared(obj.id);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) markVmOutputSchematicsShared(item, session, depth + 1);
+    return;
+  }
+  for (const k of keys) markVmOutputSchematicsShared(obj[k], session, depth + 1);
+}
+
+/** Snapshot host value tree for cache storage (zero-copy for CoW Schematics, defensive copy for Uint8Arrays). */
+function snapshotValueForCache(value: unknown, nuc: any, cowSupported: boolean, depth = 0): unknown {
   if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return value;
   if (value instanceof Uint8Array) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) {
     const u8 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
     return new Uint8Array(u8);
   }
-  if (isNativeSchematic(value)) return cloneNativeSchematic(value, nuc);
+  if (isNativeSchematic(value)) {
+    return cowSupported ? value : cloneNativeSchematic(value, nuc);
+  }
   if (nativeValueType(value)) return value; // Grid2D, Field, Palette are immutable
-  if (Array.isArray(value)) return value.map((item) => snapshotValueForCache(item, nuc, depth + 1));
+  if (Array.isArray(value)) return value.map((item) => snapshotValueForCache(item, nuc, cowSupported, depth + 1));
   const proto = Object.getPrototypeOf(value);
   if (proto === Object.prototype || proto === null) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = snapshotValueForCache(v, nuc, depth + 1);
+      out[k] = snapshotValueForCache(v, nuc, cowSupported, depth + 1);
     }
     return out;
   }
@@ -210,8 +276,9 @@ function dehydrateCachedOutputForVm(
   if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return value;
   if (value instanceof Uint8Array) return new Uint8Array(value);
   if (isNativeSchematic(value)) {
-    const cloned = cloneNativeSchematic(value, nuc);
-    const id = session.registerSchematic(cloned);
+    const cowSupported = typeof (session as any).markSchematicShared === 'function';
+    const target = cowSupported ? value : cloneNativeSchematic(value, nuc);
+    const id = (session as any).registerSchematic(target, cowSupported ? { shared: true } : undefined);
     handleTokens.set(id, tokenPrefix);
     return { __nucHandle: id, __nucKind: 'build' };
   }
@@ -841,7 +908,9 @@ function dehydrateInputsForVm(
   // Compat SchematicWrapper ({ native }) or raw native Schematic
   const maybeRaw = (value as { native?: unknown }).native ?? value;
   if (isNativeSchematic(maybeRaw)) {
-    return { __nucHandle: session.registerSchematic(maybeRaw), __nucKind: 'build' };
+    const cowSupported = typeof (session as any).markSchematicShared === 'function';
+    const id = (session as any).registerSchematic(maybeRaw, cowSupported ? { shared: true } : undefined);
+    return { __nucHandle: id, __nucKind: 'build' };
   }
 
   const ntype = nativeValueType(maybeRaw);
@@ -1005,15 +1074,49 @@ export async function executeInPsychoscript(
       const sig = computeInputSignature(inputVal, handleTokens);
       if (sig === null) return false;
       session.flushAll();
+      const cowSupported = typeof (session as any).markSchematicShared === 'function';
       const rehydrated = rehydrateOutputsFromVm(outputVal, session);
-      const snapshot = snapshotValueForCache(rehydrated, nuc);
+      const entryBlocks = estimateValueBlocks(rehydrated);
+      if (entryBlocks > MAX_NODE_MEMO_BLOCKS) {
+        // Huge schematic exceeds memo block budget: keep zero-copy passthrough
+        // within this run without pinning it across future runs.
+        const existing = nodeMemoCache.get(id);
+        if (existing) {
+          nodeMemoTotalBlocks = Math.max(0, nodeMemoTotalBlocks - existing.blockCount);
+          nodeMemoCache.delete(id);
+        }
+        return false;
+      }
+      if (cowSupported) {
+        markVmOutputSchematicsShared(outputVal, session);
+      }
+      const snapshot = snapshotValueForCache(rehydrated, nuc, cowSupported);
       const contentToken = `m${nodeMemoCounter++}`;
       tagVmOutputHandles(outputVal, handleTokens, contentToken);
-      nodeMemoCache.set(id, { codeHash: hash, inputSig: sig, contentToken, value: snapshot });
-      if (nodeMemoCache.size > MAX_NODE_MEMO_ENTRIES) {
-        const oldest = nodeMemoCache.keys().next().value;
-        if (oldest !== undefined) nodeMemoCache.delete(oldest);
+
+      const prev = nodeMemoCache.get(id);
+      if (prev) {
+        nodeMemoTotalBlocks = Math.max(0, nodeMemoTotalBlocks - prev.blockCount);
+        nodeMemoCache.delete(id);
       }
+      while (
+        nodeMemoCache.size >= MAX_NODE_MEMO_ENTRIES ||
+        (nodeMemoCache.size > 0 && nodeMemoTotalBlocks + entryBlocks > MAX_NODE_MEMO_BLOCKS)
+      ) {
+        const oldestKey = nodeMemoCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = nodeMemoCache.get(oldestKey);
+        if (oldest) nodeMemoTotalBlocks = Math.max(0, nodeMemoTotalBlocks - oldest.blockCount);
+        nodeMemoCache.delete(oldestKey);
+      }
+      nodeMemoCache.set(id, {
+        codeHash: hash,
+        inputSig: sig,
+        contentToken,
+        blockCount: entryBlocks,
+        value: snapshot,
+      });
+      nodeMemoTotalBlocks += entryBlocks;
       return true;
     }),
     now: Host.fn(() => {

@@ -517,4 +517,108 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
       workerDataStore.clear();
     }
   });
+
+  it('shares memoized Schematics zero-copy via Copy-on-Write, reuses handle IDs, releases stale runs, and exports raw bytes', async () => {
+    clearNodeMemoCache();
+    workerDataStore.clear();
+
+    const flow = {
+      nodes: [
+        { id: 'size', type: 'number_input', data: { label: 'size', value: 4 } },
+        { id: 'label', type: 'text_input', data: { label: 'label', value: 'v1' } },
+        {
+          id: 'n1',
+          type: 'code',
+          data: {
+            label: 'Base',
+            code: `
+              const size = input.slider("size", { min: 2, max: 16, default: 4 });
+              const b = Build.create("base");
+              b.box(0, 0, 0, size, 0, size, "stone");
+              return b;
+            `,
+          },
+        },
+        {
+          id: 'n2',
+          type: 'code',
+          data: {
+            label: 'ReadOnly Stats',
+            code: `
+              const base = input.build("base");
+              const label = input.text("label", "v1");
+              // Pure read-only access: CoW MUST NOT clone base!
+              return { passthrough: base, summary: label + ":" + base.blockCount() };
+            `,
+          },
+        },
+        { id: 'out1', type: 'schematic_output', data: { label: 'schematic' } },
+        { id: 'out2', type: 'output', data: { label: 'summary' } },
+      ],
+      edges: [
+        { source: 'size', sourceHandle: 'output', target: 'n1', targetHandle: 'size' },
+        { source: 'n1', sourceHandle: 'output', target: 'n2', targetHandle: 'base' },
+        { source: 'label', sourceHandle: 'output', target: 'n2', targetHandle: 'label' },
+        { source: 'n2', sourceHandle: 'passthrough', target: 'out1', targetHandle: 'input' },
+        { source: 'n2', sourceHandle: 'summary', target: 'out2', targetHandle: 'input' },
+      ],
+    };
+
+    const compiled = compileFlow(flow, { trace: true });
+
+    let lastMsg: any;
+    const handler = new MessageHandler({
+      postMessage: (m) => { lastMsg = m; },
+      postProgress: () => {},
+    });
+    await handler.handleMessage({ type: MESSAGE_TYPES.INITIALIZE, payload: {}, id: 1 });
+
+    // Run 1: produces handle h1 for n1 (and n2's read-only passthrough shares the exact same handle!).
+    await handler.handleMessage({
+      type: MESSAGE_TYPES.EXECUTE_SCRIPT,
+      payload: { code: compiled.source, inputs: { size: 4, label: 'v1' }, options: { returnHandles: true } },
+      id: 2,
+    });
+    const res1 = lastMsg.payload.result;
+    const h1 = res1.__outputs.schematic._schematicHandle;
+    expect(typeof h1).toBe('string');
+    expect(res1.__outputs.schematic._meta?.blockCount).toBe(25);
+    expect(res1.__trace.n1.value.output._schematicHandle).toBe(h1);
+
+    // Run 2: change ONLY `label` -> n1 hits CoW memo with ZERO clone -> SAME handle ID `h1`!
+    await handler.handleMessage({
+      type: MESSAGE_TYPES.EXECUTE_SCRIPT,
+      payload: { code: compiled.source, inputs: { size: 4, label: 'v2' }, options: { returnHandles: true } },
+      id: 3,
+    });
+    const res2 = lastMsg.payload.result;
+    expect(res2.__outputs.schematic._schematicHandle).toBe(h1);
+    expect(res2.__outputs.summary).toBe('v2:25');
+
+    // Run 3: change `size` -> produces a new schematic `h2` AND releases stale `h1` from WorkerDataStore!
+    await handler.handleMessage({
+      type: MESSAGE_TYPES.EXECUTE_SCRIPT,
+      payload: { code: compiled.source, inputs: { size: 5, label: 'v2' }, options: { returnHandles: true } },
+      id: 4,
+    });
+    const res3 = lastMsg.payload.result;
+    const h2 = res3.__outputs.schematic._schematicHandle;
+    expect(h2).not.toBe(h1);
+    expect(res3.__outputs.schematic._meta?.blockCount).toBe(36);
+    expect(workerDataStore.get(h1)).toBeNull();
+    expect(workerDataStore.get(h2)).not.toBeNull();
+
+    // Direct zero-Base64 serialization returns valid .schem bytes matching base64 export.
+    const liveSchem: any = workerDataStore.get(h2);
+    if (typeof liveSchem.toSchematicBytes === 'function') {
+      const buf = liveSchem.toSchematicBytes();
+      const raw = new Uint8Array(buf.len());
+      buf.copyInto(0, raw);
+      buf.clear();
+      const b64Bytes = Uint8Array.from(atob(liveSchem.toSchematicB64()), (c) => c.charCodeAt(0));
+      expect(raw).toEqual(b64Bytes);
+    }
+
+    workerDataStore.clear();
+  });
 });

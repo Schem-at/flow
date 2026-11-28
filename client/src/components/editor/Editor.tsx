@@ -847,9 +847,13 @@ export function Editor() {
       const outputs = traced.__outputs ?? {};
       const nodeById = new Map(nodes.map((n) => [n.id, n]));
 
-      // 4. DISTRIBUTE the per-node trace & outputs onto the canvas, resolving
-      //    shared schematic handles ONCE in parallel (deduped across trace +
-      //    viewers + outputs) instead of sequential worker round-trips.
+      // 4. DISTRIBUTE the per-node trace & outputs onto the canvas.
+      //    Intermediate nodes (code/group/map/bundle/switch/reroute/inspect)
+      //    keep lightweight `{ _schematicHandle, _meta }` refs with ZERO `.schem`
+      //    serialization; only nodes that actively render/export bytes on the
+      //    canvas (`viewer`, `file_output`) resolve handles eagerly (and
+      //    `OutputNode` resolves on demand via its own `SchematicViewer` /
+      //    Download handler, sharing WorkerClient's LRU `getData` cache).
       const handleMemo = new Map<string, Promise<unknown>>();
       const resolveHandleTree = async (raw: unknown): Promise<unknown> => {
         try {
@@ -864,13 +868,16 @@ export function Editor() {
           return raw;
         }
       };
+      const needsEagerResolve = (nodeType: string | undefined): boolean =>
+        nodeType === 'viewer' || nodeType === 'file_output';
 
       const traceTasks: Array<Promise<void>> = [];
       for (const [nodeId, entry] of Object.entries(trace)) {
         const node = nodeById.get(nodeId);
         if (!node) continue;
-        // Live mode: skip nodes whose value didn't change (avoids re-resolving
-        // heavy schematic handles every keystroke); errors always repaint.
+        // Live mode: skip nodes whose value didn't change (with CoW handle
+        // identity dedup, unchanged memoized schematics keep the EXACT same
+        // `_schematicHandle` ID and skip repaint/re-serialization completely).
         const changed = traceSig(lastTraceRef.current[nodeId]) !== traceSig(entry.value);
         lastTraceRef.current[nodeId] = entry.value;
         if (onlyStale && !changed && entry.status !== 'error') continue;
@@ -891,16 +898,18 @@ export function Editor() {
           continue;
         }
 
+        const eager = needsEagerResolve(node.type);
         traceTasks.push(
           (async () => {
-            const value = await resolveHandleTree(entry.value);
+            const value = eager ? await resolveHandleTree(entry.value) : entry.value;
             const output = traceValueToCache(value);
             setNodeExecutionStatus(nodeId, 'completed', output, undefined, Math.round(entry.ms));
           })()
         );
       }
 
-      // 5. OUTPUT nodes ← __outputs (sharing the same deduped handleMemo).
+      // 5. OUTPUT nodes ← __outputs (lazy handles for `output` / `schematic_output`,
+      //    eager bytes only for `file_output` which reads raw DataValue directly).
       const outputNames = collectOutputNames(nodes);
       for (const [nodeId, name] of outputNames) {
         if (!(name in outputs)) continue;
@@ -908,9 +917,11 @@ export function Editor() {
         lastTraceRef.current[`out:${nodeId}`] = outputs[name];
         if (onlyStale && !changed) continue;
         const rawOut = outputs[name];
+        const outNode = nodeById.get(nodeId);
+        const eager = needsEagerResolve(outNode?.type);
         traceTasks.push(
           (async () => {
-            const value = await resolveHandleTree(rawOut);
+            const value = eager ? await resolveHandleTree(rawOut) : rawOut;
             setNodeExecutionStatus(nodeId, 'completed', { output: value, default: value });
           })()
         );

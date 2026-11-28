@@ -277,8 +277,16 @@ const OutputNode = memo(({ id, data, selected }: NodeProps & { data: OutputNodeD
     // Schematic wrapper
     if (typeof inputValue === 'object' && inputValue !== null) {
       const obj = inputValue as Record<string, unknown>;
+      const meta = obj._meta as { blockCount?: number; dimensions?: [number, number, number] } | undefined;
+      if (meta && typeof meta.blockCount === 'number') {
+        const dims = meta.dimensions ? ` · ${meta.dimensions.join('×')}` : '';
+        return `Schematic (${meta.blockCount.toLocaleString()} blocks${dims})`;
+      }
       if ('blockCount' in obj) {
         return `Schematic (${obj.blockCount} blocks)`;
+      }
+      if ('_schematicHandle' in obj) {
+        return 'Schematic (ready)';
       }
       if (Array.isArray(inputValue)) {
         return `Array [${inputValue.length}]`;

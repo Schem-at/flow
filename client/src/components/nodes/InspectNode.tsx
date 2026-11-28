@@ -56,6 +56,11 @@ export function previewValue(value: unknown): { text: string; kind: string } {
       typeof (v as { get_dimensions?: unknown }).get_dimensions === 'function' ||
       (fmt !== undefined && 'data' in v && SCHEMATIC_FORMATS.includes(fmt))
     ) {
+      const meta = v._meta as { blockCount?: number; dimensions?: [number, number, number] } | undefined;
+      if (meta && typeof meta.blockCount === 'number') {
+        const dims = meta.dimensions ? ` · ${meta.dimensions.join('×')}` : '';
+        return { text: `Schematic (${meta.blockCount.toLocaleString()} blocks${dims})`, kind: 'schematic' };
+      }
       return { text: 'Schematic', kind: 'schematic' };
     }
     if ('width' in v && 'height' in v && 'data' in v) {

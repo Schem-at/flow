@@ -57,6 +57,8 @@ export interface SerializeOptions {
  */
 export class WorkerDataStore {
   private dataMap = new Map<string, StoredData>();
+  /** Object-identity index so unchanged CoW Schematics reuse the same handle ID across runs. */
+  private objectToHandleId = new WeakMap<object, string>();
   private idCounter = 0;
   private maxSize: number;
   private currentSize = 0;
@@ -112,6 +114,20 @@ export class WorkerDataStore {
     format: DataFormat,
     options: StoreDataOptions = {}
   ): DataHandle {
+    // Reuse existing handle if the exact same live object (e.g. a CoW cached
+    // native Schematic) is already resident in the store.
+    if (value && typeof value === 'object' && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) {
+      const existingId = this.objectToHandleId.get(value as object);
+      if (existingId) {
+        const existing = this.dataMap.get(existingId);
+        if (existing && existing.handle.format === format) {
+          existing.lastAccess = Date.now();
+          if (options.pinned) existing.pinned = true;
+          return existing.handle;
+        }
+      }
+    }
+
     const id = this.generateId();
     const byteSize = this.estimateSize(value);
     if (byteSize > this.maxSize) throw new Error("Result exceeds the worker data budget.");
@@ -139,6 +155,9 @@ export class WorkerDataStore {
     };
 
     this.dataMap.set(id, stored);
+    if (value && typeof value === 'object' && !ArrayBuffer.isView(value) && !(value instanceof ArrayBuffer)) {
+      this.objectToHandleId.set(value as object, id);
+    }
     this.currentSize += byteSize;
 
     return handle;
@@ -229,6 +248,11 @@ export class WorkerDataStore {
     const stored = this.dataMap.get(handleId);
     if (!stored) return false;
 
+    if (stored.value && typeof stored.value === 'object') {
+      if (this.objectToHandleId.get(stored.value as object) === handleId) {
+        this.objectToHandleId.delete(stored.value as object);
+      }
+    }
     this.currentSize -= stored.handle.byteSize;
     this.dataMap.delete(handleId);
     return true;
@@ -277,6 +301,7 @@ export class WorkerDataStore {
    */
   clear(): void {
     this.dataMap.clear();
+    this.objectToHandleId = new WeakMap<object, string>();
     this.currentSize = 0;
   }
 
