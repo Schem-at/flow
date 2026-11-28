@@ -18,6 +18,7 @@ import { inputFieldType } from '../tools/fields.js';
 
 import { stripTypes, positionalInputNames, isSimpleScriptSource, extractScriptContract } from './index.js';
 import { expandFormNodes } from './form.js';
+import { lowerSubflowNodes } from './migrate.js';
 import { contractToTypeScript } from './codegen.js';
 import type { BlockContract, FlowType } from '../types/flow-type.js';
 import { defaultValueForType } from '../types/flow-type.js';
@@ -26,8 +27,14 @@ import { isAssetNodeData, type AssetNodeData } from '../utils/assets.js';
 import {
   isGroupNodeData,
   isMapNodeData,
+  isBranchNodeData,
+  isRepeatNodeData,
+  isExportNodeData,
   type GroupNodeData,
   type MapNodeData,
+  type BranchNodeData,
+  type RepeatNodeData,
+  type ExportNodeData,
   type BoundaryPort,
 } from './group.js';
 
@@ -105,7 +112,8 @@ const OUTPUT_TYPES = new Set(['output', 'file_output', 'schematic_output']);
  * renders a small preview in the UI. All pass their single input straight to
  * their single output and compile away to nothing.
  */
-const PASSTHROUGH_TYPES = new Set(['viewer', 'reroute', 'inspect']);
+const PASSTHROUGH_TYPES = new Set(['viewer', 'reroute', 'inspect', 'preview']);
+const CODE_NODE_TYPES = new Set(['code', 'script']);
 
 /**
  * Field descriptor shared by bundle (input fields → object) and unbundle
@@ -181,7 +189,7 @@ function hashString(text: string): string {
 }
 
 function hashFlowInternal(flow: FlowLike, ignoreInputValues: boolean): string {
-  flow = expandFormNodes(flow);
+  flow = lowerSubflowNodes(expandFormNodes(flow));
   const relevant = {
     nodes: [...flow.nodes]
       .map((n) => ({
@@ -219,6 +227,33 @@ function hashFlowInternal(flow: FlowLike, ignoreInputValues: boolean): string {
               bodyOutputs: n.data.bodyOutputs,
               resultPort: n.data.resultPort ?? null,
             }
+          : null,
+        // branch nodes: lazy conditional subgraphs
+        branch: n.type === 'branch' && isBranchNodeData(n.data)
+          ? {
+              thenSubgraph: n.data.thenSubgraph,
+              elseSubgraph: n.data.elseSubgraph ?? null,
+              branchInputs: n.data.branchInputs,
+              elseInputs: n.data.elseInputs ?? null,
+              thenOutputs: n.data.thenOutputs,
+              elseOutputs: n.data.elseOutputs ?? null,
+              resultPort: n.data.resultPort ?? null,
+            }
+          : null,
+        // repeat nodes: iterative loop subgraph + bounds
+        repeat: n.type === 'repeat' && isRepeatNodeData(n.data)
+          ? {
+              subgraph: n.data.subgraph,
+              bodyInputs: n.data.bodyInputs,
+              bodyOutputs: n.data.bodyOutputs,
+              resultPort: n.data.resultPort ?? null,
+              defaultCount: n.data.defaultCount ?? null,
+              maxIterations: n.data.maxIterations ?? null,
+            }
+          : null,
+        // export nodes: format + filename
+        exportCfg: n.type === 'export' && isExportNodeData(n.data)
+          ? { format: n.data.format, filename: n.data.filename ?? null }
           : null,
         // bundled assets are execution-relevant content
         asset: isAssetNodeData(n.data)
@@ -330,7 +365,7 @@ export interface TracedResult {
 }
 
 export function compileFlow(flow: FlowLike, options?: CompileFlowOptions): CompiledFlow {
-  flow = expandFormNodes(flow);
+  flow = lowerSubflowNodes(expandFormNodes(flow));
   return compileGraph(flow, { trace: options?.trace, memo: options?.memo });
 }
 
@@ -397,33 +432,24 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     boundaryByTarget.set(`${b.internalNodeId}::${b.internalHandle ?? ''}`, b);
   }
   const nodes = new Map(flow.nodes.map((n) => [n.id, n]));
-  const codeNodes = flow.nodes.filter((n) => n.type === 'code');
+  const codeNodes = flow.nodes.filter((n) => CODE_NODE_TYPES.has(n.type));
   const inputNodes = flow.nodes.filter((n) => INPUT_TYPES.has(n.type));
   const assetNodes = flow.nodes.filter((n) => n.type === 'asset' && isAssetNodeData(n.data));
   const outputNodes = flow.nodes.filter((n) => OUTPUT_TYPES.has(n.type));
   const constantNodes = flow.nodes.filter((n) => n.type === 'constant');
-  // Bundle/unbundle are value transformers: they participate in execution order
-  // (a bundle can read a code node's result; a code node can read an unbundled
-  // field) and each binds one `const` inside generate().
   const bundleNodes = flow.nodes.filter((n) => n.type === 'bundle');
   const unbundleNodes = flow.nodes.filter((n) => n.type === 'unbundle');
-  // Group nodes embed a nested subgraph; each binds one `const` (the awaited
-  // result object of the inlined subgraph closure) inside generate().
   const groupNodes = flow.nodes.filter((n) => n.type === 'group' && isGroupNodeData(n.data));
-  // Switch nodes are value transformers: a `selector` index picks one of N case
-  // inputs (or a `default`). Each binds one `const` inside generate().
   const switchNodes = flow.nodes.filter((n) => n.type === 'switch');
-  // Map nodes embed a BODY subgraph (like group) and iterate it over a `list`
-  // input, binding one awaited `const` (the mapped list) inside generate().
   const mapNodes = flow.nodes.filter((n) => n.type === 'map' && isMapNodeData(n.data));
-  // Viewers AND reroutes are transparent: edges through them resolve to the
-  // upstream producer (see resolveThroughViewers).
+  const branchNodes = flow.nodes.filter((n) => n.type === 'branch' && isBranchNodeData(n.data));
+  const repeatNodes = flow.nodes.filter((n) => n.type === 'repeat' && isRepeatNodeData(n.data));
+  const exportNodes = flow.nodes.filter((n) => n.type === 'export' && isExportNodeData(n.data));
   const viewerNodes = new Set(
     flow.nodes.filter((n) => PASSTHROUGH_TYPES.has(n.type)).map((n) => n.id)
   );
 
   const isSubgraph = !!options.boundaryInputs || !!options.boundaryOutputs;
-  // Forms may simply expose data through outputs without requiring a code node.
   if (
     codeNodes.length === 0 &&
     !(outputNodes.length > 0 && (inputNodes.length + constantNodes.length + assetNodes.length > 0)) &&
@@ -432,7 +458,10 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     unbundleNodes.length === 0 &&
     groupNodes.length === 0 &&
     switchNodes.length === 0 &&
-    mapNodes.length === 0
+    mapNodes.length === 0 &&
+    branchNodes.length === 0 &&
+    repeatNodes.length === 0 &&
+    exportNodes.length === 0
   ) {
     throw new FlowCompileError('Flow has no code nodes');
   }
@@ -455,7 +484,17 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   // Code, bundle and unbundle nodes are all "evaluated" in dependency order:
   // each is bound to a local inside generate(), so an edge between any two of
   // them imposes an ordering constraint.
-  const orderNodes = [...codeNodes, ...bundleNodes, ...unbundleNodes, ...groupNodes, ...switchNodes, ...mapNodes];
+  const orderNodes = [
+    ...codeNodes,
+    ...bundleNodes,
+    ...unbundleNodes,
+    ...groupNodes,
+    ...switchNodes,
+    ...mapNodes,
+    ...branchNodes,
+    ...repeatNodes,
+    ...exportNodes,
+  ];
   const indegree = new Map<string, number>(orderNodes.map((n) => [n.id, 0]));
   const downstream = new Map<string, string[]>();
   const resolveThroughViewers = (
@@ -534,6 +573,18 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   const mapVar = new Map<string, string>(); // map node id → awaited mapped-list const
   for (const node of mapNodes) {
     mapVar.set(node.id, `__map_${sanitizeId(node.id, used)}`);
+  }
+  const branchVar = new Map<string, string>(); // branch node id → lazy branch result const
+  for (const node of branchNodes) {
+    branchVar.set(node.id, `__br_${sanitizeId(node.id, used)}`);
+  }
+  const repeatVar = new Map<string, string>(); // repeat node id → final reduced state const
+  for (const node of repeatNodes) {
+    repeatVar.set(node.id, `__rep_${sanitizeId(node.id, used)}`);
+  }
+  const exportVar = new Map<string, string>(); // export node id → encoded file/archive const
+  for (const node of exportNodes) {
+    exportVar.set(node.id, `__exp_${sanitizeId(node.id, used)}`);
   }
   const assetVar = new Map<string, string>(); // asset node id → baked const
   for (const node of assetNodes) {
@@ -622,6 +673,19 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       const out = node.data.bodyOutputs.find((p) => p.name === resultPort) ?? node.data.bodyOutputs[0];
       return { kind: 'list', of: out?.type ?? { kind: 'unknown' } };
     }
+    if (node.type === 'branch' && isBranchNodeData(node.data)) {
+      const portName = sourceHandle || node.data.resultPort;
+      const out = node.data.thenOutputs.find((p) => p.name === portName) ?? node.data.thenOutputs[0];
+      return out?.type ?? { kind: 'unknown' };
+    }
+    if (node.type === 'repeat' && isRepeatNodeData(node.data)) {
+      const resultPort = node.data.resultPort ?? 'result';
+      const out = node.data.bodyOutputs.find((p) => p.name === resultPort) ?? node.data.bodyOutputs[0];
+      return out?.type ?? { kind: 'unknown' };
+    }
+    if (node.type === 'export' && isExportNodeData(node.data)) {
+      return { kind: 'file' };
+    }
     if (node.type === 'asset' && isAssetNodeData(node.data)) {
       return node.data.assetKind === 'image'
         ? { kind: 'image' }
@@ -629,7 +693,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
           ? { kind: 'schematic' }
           : { kind: 'unknown' };
     }
-    if (node.type === 'code') {
+    if (CODE_NODE_TYPES.has(node.type)) {
       const outputs = node.data.contract!.outputs;
       const keys = Object.keys(outputs);
       const key = sourceHandle && keys.includes(sourceHandle) ? sourceHandle : keys.length === 1 ? keys[0] : sourceHandle;
@@ -683,12 +747,25 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       // The map binds the awaited mapped list; the single output reads it.
       return mapVar.get(real)!;
     }
+    if (node.type === 'branch' && isBranchNodeData(node.data)) {
+      const key =
+        (sourceHandle && node.data.thenOutputs.some((p) => p.name === sourceHandle) ? sourceHandle : null) ??
+        node.data.resultPort ??
+        (node.data.thenOutputs.length === 1 ? node.data.thenOutputs[0].name : null);
+      return key ? `${branchVar.get(real)!}?.[${literal(key)}]` : branchVar.get(real)!;
+    }
+    if (node.type === 'repeat' && isRepeatNodeData(node.data)) {
+      return repeatVar.get(real)!;
+    }
+    if (node.type === 'export' && isExportNodeData(node.data)) {
+      return exportVar.get(real)!;
+    }
     if (node.type === 'asset') {
       const name = assetVar.get(real);
       if (!name) throw new FlowCompileError(`Asset node "${node.data.label || real}" has no data`);
       return name;
     }
-    if (node.type === 'code') {
+    if (CODE_NODE_TYPES.has(node.type)) {
       const contract = node.data.contract!;
       const outputs = Object.keys(contract.outputs);
       let key = sourceHandle ?? undefined;
@@ -765,9 +842,15 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       const asset = node.data as unknown as AssetNodeData;
       lines.push(`// ── asset: ${node.data.label || asset.name || node.id} ──`);
       if (asset.assetKind === 'image') {
-        lines.push(
-          `const ${assetVar.get(node.id)} = (function () { const b = __b64(${literal(asset.base64)}); return { width: ${literal(asset.width)}, height: ${literal(asset.height)}, data: typeof Uint8ClampedArray !== "undefined" ? new Uint8ClampedArray(b.buffer, b.byteOffset, b.byteLength) : b }; })();`
-        );
+        if ((asset.format || 'rgba').toLowerCase() === 'rgba') {
+          lines.push(
+            `const ${assetVar.get(node.id)} = (function () { const b = __b64(${literal(asset.base64)}); return { width: ${literal(asset.width)}, height: ${literal(asset.height)}, data: typeof Uint8ClampedArray !== "undefined" ? new Uint8ClampedArray(b.buffer, b.byteOffset, b.byteLength) : b }; })();`
+          );
+        } else {
+          lines.push(
+            `const ${assetVar.get(node.id)} = { format: ${literal(asset.format)}, width: ${literal(asset.width)}, height: ${literal(asset.height)}, data: __b64(${literal(asset.base64)}), metadata: { name: ${literal(asset.name ?? node.data.label ?? 'image')} } };`
+          );
+        }
       } else if (asset.assetKind === 'schematic') {
         // Rehydrate to a live Build (Psychoscript — decode base64 on trusted host)
         // or compat Schematic wrapper — baked consts never pass through dehydrateInputsForVm.
@@ -795,9 +878,8 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
 
   for (const id of order) {
     const node = nodes.get(id)!;
-    // Bundle/unbundle nodes have no block source — they emit inline inside
-    // generate() (below), not as a factory IIFE.
-    if (node.type !== 'code') continue;
+    // Meta nodes emit inline inside generate() (below), not as factory IIFEs.
+    if (!CODE_NODE_TYPES.has(node.type)) continue;
     const stripped = stripTypes(node.data.code!).trim();
     if (/^\s*(import|export)\s/m.test(stripped)) {
       throw new FlowCompileError(
@@ -887,7 +969,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     progressLine?: string;
   }
 
-  const codeOrderCount = order.filter((id) => nodes.get(id)!.type === 'code').length;
+  const codeOrderCount = order.filter((id) => CODE_NODE_TYPES.has(nodes.get(id)!.type)).length;
   let codeIndex = 0;
 
   const buildNodeBinding = (id: string): WaveBinding => {
@@ -1011,6 +1093,141 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
         expr: mapExpr,
         awaited: true,
         comment: `  // map: ${node.data.label || id}`,
+      };
+    }
+
+    // ── branch: lazy conditional (ONLY executes the taken branch subgraph!) ──
+    if (node.type === 'branch' && isBranchNodeData(node.data)) {
+      const bdata = node.data as BranchNodeData;
+      const condEdge = flow.edges.find(
+        (e) => e.target === id && ((e.targetHandle ?? '') === 'condition' || (e.targetHandle ?? '') === 'cond')
+      );
+      const condExpr = condEdge
+        ? sourceExpression(condEdge.source, condEdge.sourceHandle)
+        : boundaryExprFor(id, 'condition') ?? 'false';
+
+      const buildBranchArgs = (ports: BoundaryPort[]): string => {
+        const entries: string[] = [];
+        for (const port of ports) {
+          const edge = flow.edges.find(
+            (e) => e.target === id && (e.targetHandle ?? '') === port.name
+          );
+          if (edge) {
+            entries.push(`${literal(port.name)}: ${sourceExpression(edge.source, edge.sourceHandle)}`);
+          } else {
+            const b = boundaryExprFor(id, port.name);
+            if (b) entries.push(`${literal(port.name)}: ${b}`);
+          }
+        }
+        return `{ ${entries.join(', ')} }`;
+      };
+
+      const thenClosure = compileBoundaryClosure(bdata.thenSubgraph, bdata.branchInputs, bdata.thenOutputs);
+      const thenArgs = buildBranchArgs(bdata.branchInputs);
+      const hasElse =
+        !!bdata.elseSubgraph &&
+        Array.isArray(bdata.elseSubgraph.nodes) &&
+        bdata.elseSubgraph.nodes.length > 0;
+      const elseExpr = hasElse
+        ? `(${compileBoundaryClosure(
+            bdata.elseSubgraph!,
+            bdata.elseInputs ?? bdata.branchInputs,
+            bdata.elseOutputs ?? bdata.thenOutputs
+          )})(${buildBranchArgs(bdata.elseInputs ?? bdata.branchInputs)})`
+        : 'undefined';
+
+      const branchExpr = `(${condExpr} ? (${thenClosure})(${thenArgs}) : ${elseExpr})`;
+      return {
+        id,
+        varName: branchVar.get(id)!,
+        expr: branchExpr,
+        awaited: true,
+        comment: `  // branch (lazy): ${node.data.label || id}`,
+      };
+    }
+
+    // ── repeat: iterative reduce/loop over a body subgraph ──────────────────
+    if (node.type === 'repeat' && isRepeatNodeData(node.data)) {
+      const rdata = node.data as RepeatNodeData;
+      const closure = compileBoundaryClosure(rdata.subgraph, rdata.bodyInputs, rdata.bodyOutputs);
+      const initEdge = flow.edges.find(
+        (e) => e.target === id && ((e.targetHandle ?? '') === 'initial' || (e.targetHandle ?? '') === 'state')
+      );
+      const initExpr = initEdge
+        ? sourceExpression(initEdge.source, initEdge.sourceHandle)
+        : boundaryExprFor(id, 'initial') ?? boundaryExprFor(id, 'state') ?? 'undefined';
+      const countEdge = flow.edges.find(
+        (e) => e.target === id && (e.targetHandle ?? '') === 'count'
+      );
+      const defaultCount = typeof rdata.defaultCount === 'number' && Number.isFinite(rdata.defaultCount) ? rdata.defaultCount : 3;
+      const countExpr = countEdge
+        ? sourceExpression(countEdge.source, countEdge.sourceHandle)
+        : boundaryExprFor(id, 'count') ?? String(defaultCount);
+      const maxIter = Math.min(10000, Math.max(1, Math.floor(rdata.maxIterations ?? 1000)));
+      const resultPort = rdata.resultPort ?? 'result';
+
+      const argParts: string[] = [];
+      for (const port of rdata.bodyInputs) {
+        if (port.name === 'state') {
+          argParts.push('state: __state');
+        } else if (port.name === 'index') {
+          argParts.push('index: __index');
+        } else {
+          const edge = flow.edges.find((e) => e.target === id && (e.targetHandle ?? '') === port.name);
+          if (edge) {
+            argParts.push(`${literal(port.name)}: ${sourceExpression(edge.source, edge.sourceHandle)}`);
+          } else {
+            const b = boundaryExprFor(id, port.name);
+            if (b) argParts.push(`${literal(port.name)}: ${b}`);
+          }
+        }
+      }
+
+      const repeatExpr =
+        `(async () => {\n` +
+        `    let __state = ${initExpr};\n` +
+        `    const __n = Math.max(0, Math.min(${maxIter}, Math.floor(Number(${countExpr}) || 0)));\n` +
+        `    const __body = ${closure};\n` +
+        `    for (let __index = 0; __index < __n; __index++) {\n` +
+        `      const __res = await __body({ ${argParts.join(', ')} });\n` +
+        `      __state = __res?.[${literal(resultPort)}];\n` +
+        `    }\n` +
+        `    return __state;\n` +
+        `  })()`;
+      return {
+        id,
+        varName: repeatVar.get(id)!,
+        expr: repeatExpr,
+        awaited: true,
+        comment: `  // repeat: ${node.data.label || id}`,
+      };
+    }
+
+    // ── export: explicit format conversion / multi-file .zip bundler ────────
+    if (node.type === 'export' && isExportNodeData(node.data)) {
+      const edata = node.data as ExportNodeData;
+      const inEdge =
+        flow.edges.find((e) => e.target === id && ((e.targetHandle ?? '') === 'input' || (e.targetHandle ?? '') === 'value')) ??
+        flow.edges.find((e) => e.target === id && (e.targetHandle ?? '') !== 'format' && (e.targetHandle ?? '') !== 'filename');
+      const valExpr = inEdge
+        ? sourceExpression(inEdge.source, inEdge.sourceHandle)
+        : boundaryExprFor(id, 'input') ?? 'undefined';
+      const fmtEdge = flow.edges.find((e) => e.target === id && (e.targetHandle ?? '') === 'format');
+      const fmtExpr = fmtEdge
+        ? sourceExpression(fmtEdge.source, fmtEdge.sourceHandle)
+        : literal(edata.format);
+      const nameEdge = flow.edges.find((e) => e.target === id && (e.targetHandle ?? '') === 'filename');
+      const nameExpr = nameEdge
+        ? sourceExpression(nameEdge.source, nameEdge.sourceHandle)
+        : literal(edata.filename || edata.label || 'output');
+
+      const exportExpr = `(typeof __export_value === "function" ? __export_value(${valExpr}, ${fmtExpr}, ${nameExpr}) : ${valExpr})`;
+      return {
+        id,
+        varName: exportVar.get(id)!,
+        expr: exportExpr,
+        awaited: true,
+        comment: `  // export (${edata.format}): ${node.data.label || id}`,
       };
     }
 
@@ -1145,7 +1362,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   if (outputEntries.length === 0) {
     // No output nodes: expose the terminal code nodes' full results.
     const terminals = order.filter(
-      (id) => nodes.get(id)!.type === 'code' && !(downstream.get(id) ?? []).length
+      (id) => CODE_NODE_TYPES.has(nodes.get(id)!.type) && !(downstream.get(id) ?? []).length
     );
     for (const id of terminals) {
       const node = nodes.get(id)!;
@@ -1214,7 +1431,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   }
   if (Object.keys(contract.outputs).length === 0) {
     const terminals = order.filter(
-      (id) => nodes.get(id)!.type === 'code' && !(downstream.get(id) ?? []).length
+      (id) => CODE_NODE_TYPES.has(nodes.get(id)!.type) && !(downstream.get(id) ?? []).length
     );
     for (const id of terminals) {
       const node = nodes.get(id)!;

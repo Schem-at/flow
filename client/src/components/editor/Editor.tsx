@@ -19,13 +19,12 @@ import {
 import '@xyflow/react/dist/style.css';
 import type { Edge } from '@xyflow/react';
 import type { CompiledFlow, TracedResult } from '@flow/core';
-import { isAssetNodeData, assetNodeValue, inputDefault, validateToolInputs, compileFlow, compileBlock, hashFlowStructure, FlowCompileError } from '@flow/core';
+import { validateToolInputs, compileFlow, compileBlock, hashFlowStructure, FlowCompileError } from '@flow/core';
 import { type FlowNode } from '../../store/flowStore';
 import {
   collectFlowInputs,
   collectOutputNames,
   traceValueToCache,
-  flowHasSubflowNodes,
 } from '../../lib/tracePlan';
 
 import { 
@@ -440,43 +439,7 @@ export function Editor() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [undo, redo, canUndo, canRedo, handleDuplicateNode, handleCopyNodes, handlePasteNodes, handleZoomToFit, nodes, selectedNodeId, groupSelected, ungroupNode, addExecutionLog]);
   
-  const { executeScript, executeSubflow, workerClient } = useLocalExecutor();
-
-  // Module code resolution cache + helper
-  const moduleCodeCacheRef = useRef<Map<string, string>>(new Map());
-  const resolveNodeCode = useCallback(async (node: FlowNode): Promise<string> => {
-    const ref = (node.data as Record<string, unknown>).moduleRef as { id: string; version?: string } | undefined;
-    if (!ref?.id) return (node.data as Record<string, unknown>).code as string || '';
-
-    const cacheKey = `${ref.id}@${ref.version || 'latest'}`;
-    if (moduleCodeCacheRef.current.has(cacheKey)) return moduleCodeCacheRef.current.get(cacheKey)!;
-
-    const SERVER_URL = import.meta.env.VITE_SERVER_URL || '';
-    const params = ref.version ? `?version=${encodeURIComponent(ref.version)}` : '';
-    const res = await fetch(`${SERVER_URL}/api/modules/${ref.id}/resolve${params}`, { credentials: 'include' });
-    const json = await res.json();
-    if (!json.success) throw new Error(`Failed to load module: ${ref.id}`);
-
-    moduleCodeCacheRef.current.set(cacheKey, json.code);
-    return json.code;
-  }, []);
-
-  // Listen for module updates to clear cache
-  useEffect(() => {
-    const handler = (e: Event) => {
-      const moduleId = (e as CustomEvent).detail?.moduleId;
-      if (moduleId) {
-        // Clear all cached entries for this module
-        for (const key of moduleCodeCacheRef.current.keys()) {
-          if (key.startsWith(moduleId)) {
-            moduleCodeCacheRef.current.delete(key);
-          }
-        }
-      }
-    };
-    window.addEventListener('module-updated', handler);
-    return () => window.removeEventListener('module-updated', handler);
-  }, []);
+  const { executeScript, workerClient } = useLocalExecutor();
 
   // Heal module nodes that lost their ports (older flows, or contracts wiped
   // by pre-fix versions): re-derive contract+io from the resolved module code,
@@ -557,51 +520,6 @@ export function Editor() {
       })();
     }
   }, [nodes]);
-
-  /**
-   * Get nodes in topological order for execution
-   * Returns nodes from inputs → code → viewers
-   */
-  const getExecutionOrder = useCallback((nodes: FlowNode[], edges: Edge[]): FlowNode[] => {
-    const nodeMap = new Map(nodes.map(n => [n.id, n]));
-    const inDegree = new Map<string, number>();
-    const adjacency = new Map<string, string[]>();
-    
-    // Initialize
-    for (const node of nodes) {
-      inDegree.set(node.id, 0);
-      adjacency.set(node.id, []);
-    }
-    
-    // Build graph
-    for (const edge of edges) {
-      const targets = adjacency.get(edge.source) || [];
-      targets.push(edge.target);
-      adjacency.set(edge.source, targets);
-      inDegree.set(edge.target, (inDegree.get(edge.target) || 0) + 1);
-    }
-    
-    // Kahn's algorithm
-    const queue: string[] = [];
-    for (const [nodeId, degree] of inDegree) {
-      if (degree === 0) queue.push(nodeId);
-    }
-    
-    const sorted: FlowNode[] = [];
-    while (queue.length > 0) {
-      const nodeId = queue.shift()!;
-      const node = nodeMap.get(nodeId);
-      if (node) sorted.push(node);
-      
-      for (const neighbor of adjacency.get(nodeId) || []) {
-        const newDegree = (inDegree.get(neighbor) || 1) - 1;
-        inDegree.set(neighbor, newDegree);
-        if (newDegree === 0) queue.push(neighbor);
-      }
-    }
-    
-    return sorted;
-  }, []);
 
   // ── type-mismatch connection prompt ──────────────────────────────────────
   const pendingConnection = useFlowStore((state) => state.pendingConnection);
@@ -729,13 +647,6 @@ export function Editor() {
   const runUnifiedFlow = useCallback(
     async (opts: { onlyStale?: boolean } = {}): Promise<void> => {
       const onlyStale = !!opts.onlyStale;
-
-      // Subflow nodes aren't foldable — hand the whole flow to the legacy
-      // subflow-aware executor (kept solely for this case).
-      if (flowHasSubflowNodes(nodes)) {
-        await runSubflowLegacyRef.current?.(onlyStale);
-        return;
-      }
 
       setIsExecuting(true);
       if (!onlyStale) clearExecutionLogs();
@@ -868,8 +779,12 @@ export function Editor() {
           return raw;
         }
       };
-      const needsEagerResolve = (nodeType: string | undefined): boolean =>
-        nodeType === 'viewer' || nodeType === 'file_output';
+      const needsEagerResolve = (node: FlowNode | undefined): boolean => {
+        if (!node) return false;
+        if (node.type === 'viewer' || node.type === 'file_output') return true;
+        if (node.type === 'preview') return (node.data as { mode?: string })?.mode === 'expanded';
+        return false;
+      };
 
       const traceTasks: Array<Promise<void>> = [];
       for (const [nodeId, entry] of Object.entries(trace)) {
@@ -898,7 +813,7 @@ export function Editor() {
           continue;
         }
 
-        const eager = needsEagerResolve(node.type);
+        const eager = needsEagerResolve(node);
         traceTasks.push(
           (async () => {
             const value = eager ? await resolveHandleTree(entry.value) : entry.value;
@@ -918,7 +833,7 @@ export function Editor() {
         if (onlyStale && !changed) continue;
         const rawOut = outputs[name];
         const outNode = nodeById.get(nodeId);
-        const eager = needsEagerResolve(outNode?.type);
+        const eager = needsEagerResolve(outNode);
         traceTasks.push(
           (async () => {
             const value = eager ? await resolveHandleTree(rawOut) : rawOut;
@@ -953,253 +868,6 @@ export function Editor() {
     () => runUnifiedFlow({ onlyStale: true }),
     [runUnifiedFlow]
   );
-
-  // ── SUBFLOW-ONLY LEGACY EXECUTOR ─────────────────────────────────────────
-  // The single node type `compileFlow` cannot fold is `subflow` (embedded
-  // `flowDefinition`, run in-worker via `executeSubflow`). Flows that contain
-  // one fall back to this trimmed topological executor — it handles input /
-  // file_input / asset / code / viewer / output / file_output / subflow and
-  // resolves schematic handles for viewers + outputs, exactly as before. Kept
-  // deliberately minimal and documented; the common (subflow-free) case never
-  // reaches it. Invoked via a ref so the unified run (declared above) can call
-  // it without a circular dependency.
-  const runSubflowLegacy = useCallback(
-    async (onlyStale: boolean): Promise<void> => {
-      setIsExecuting(true);
-      if (!onlyStale) clearExecutionLogs();
-      addExecutionLog('Running flow (subflow mode)…');
-
-      const nodeOutputs = new Map<string, Record<string, unknown>>();
-
-      // Seed cached outputs so already-computed nodes feed downstream.
-      const cacheSnapshot = useFlowStore.getState().nodeCache;
-      for (const node of nodes) {
-        const cache = cacheSnapshot[node.id];
-        if ((cache?.status === 'completed' || cache?.status === 'cached') && cache.output) {
-          nodeOutputs.set(node.id, cache.output as Record<string, unknown>);
-        }
-      }
-
-      const pickValue = (
-        sourceOutput: Record<string, unknown>,
-        sourceHandle: string | null | undefined,
-        targetHandle?: string | null
-      ): unknown => {
-        const key = sourceHandle || targetHandle || 'default';
-        if (key in sourceOutput) return sourceOutput[key];
-        if ('default' in sourceOutput) return sourceOutput['default'];
-        const keys = Object.keys(sourceOutput);
-        return keys.length === 1 ? sourceOutput[keys[0]] : undefined;
-      };
-
-      const resolveForDisplay = async (value: unknown): Promise<unknown> => {
-        if (value && typeof value === 'object') {
-          try {
-            return await workerClient.resolveSchematicHandles(value);
-          } catch {
-            return value;
-          }
-        }
-        return value;
-      };
-
-      try {
-        const order = getExecutionOrder(nodes, edges);
-        for (const node of nodes) setNodeExecutionStatus(node.id, 'pending');
-
-        for (const node of order) {
-          // input / file_input
-          if (node.type?.includes('input') && !node.type?.includes('schematic')) {
-            const outputValue = inputDefault(node);
-            const output = { output: outputValue, default: outputValue };
-            nodeOutputs.set(node.id, output);
-            setNodeExecutionStatus(node.id, 'completed', output);
-            continue;
-          }
-
-          if (node.type === 'asset') {
-            if (isAssetNodeData(node.data)) {
-              const value = assetNodeValue(node.data);
-              const output = { output: value, default: value };
-              nodeOutputs.set(node.id, output);
-              setNodeExecutionStatus(node.id, 'completed', output);
-            } else {
-              setNodeExecutionStatus(
-                node.id,
-                'error',
-                undefined,
-                createSimpleError('Asset node has no file — pick one')
-              );
-            }
-            continue;
-          }
-
-          if (node.type === 'code') {
-            const code = await resolveNodeCode(node as unknown as FlowNode);
-            if (!code) {
-              setNodeExecutionStatus(node.id, 'error', undefined, createSimpleError('No script'));
-              continue;
-            }
-            const inputValues: Record<string, unknown> = {};
-            for (const edge of edges.filter((e) => e.target === node.id)) {
-              const sourceOutput = nodeOutputs.get(edge.source);
-              if (!sourceOutput) continue;
-              const inputName = edge.targetHandle || 'default';
-              inputValues[inputName] = pickValue(sourceOutput, edge.sourceHandle, inputName);
-            }
-            setExecutingNodeId(node.id);
-            setNodeExecutionStatus(node.id, 'running');
-            const startTime = Date.now();
-            const result = await executeScript(code, inputValues, { returnHandles: true });
-            const executionTime = Date.now() - startTime;
-            useFlowStore.getState().setNodeProgress(node.id, undefined);
-            if (result.success) {
-              let finalResult: Record<string, unknown> = {
-                ...((result.result as Record<string, unknown> | undefined) ?? {}),
-              };
-              if (result.schematicHandles) {
-                for (const [key, handleId] of Object.entries(result.schematicHandles)) {
-                  finalResult[key] = { _schematicHandle: handleId };
-                }
-              }
-              if (Object.keys(finalResult).length === 0) finalResult = result.result || {};
-              if (Object.keys(finalResult).length === 1 && !('default' in finalResult)) {
-                finalResult['default'] = finalResult[Object.keys(finalResult)[0]];
-              }
-              nodeOutputs.set(node.id, finalResult);
-              setNodeExecutionStatus(node.id, 'completed', finalResult, undefined, executionTime);
-            } else {
-              const execError = result.error
-                ? parseExecutionError(result.error, node.data.code)
-                : createSimpleError('Unknown execution error');
-              setNodeExecutionStatus(node.id, 'error', undefined, execError);
-              break;
-            }
-            continue;
-          }
-
-          if (node.type === 'viewer' || node.type === 'output' || node.type === 'file_output') {
-            const incomingEdge = edges.find((e) => e.target === node.id);
-            if (!incomingEdge) continue;
-            const sourceOutput = nodeOutputs.get(incomingEdge.source);
-            if (!sourceOutput) continue;
-            const raw = pickValue(sourceOutput, incomingEdge.sourceHandle);
-            const display = await resolveForDisplay(raw);
-            if (node.type === 'viewer') {
-              setNodeExecutionStatus(node.id, 'completed', { default: display });
-              if ((node.data as { passthrough?: boolean }).passthrough) {
-                nodeOutputs.set(node.id, { output: raw, default: raw });
-              }
-            } else {
-              setNodeExecutionStatus(node.id, 'completed', { output: display, default: display });
-              nodeOutputs.set(node.id, { output: display, default: display });
-            }
-            continue;
-          }
-
-          if (node.type === 'subflow') {
-            const subflowData = node.data as {
-              subflowConfig: { outputs: { id: string }[] };
-              flowDefinition?: { nodes: FlowNode[]; edges: Edge[] };
-            };
-            if (!subflowData.flowDefinition) {
-              setNodeExecutionStatus(
-                node.id,
-                'error',
-                undefined,
-                createSimpleError('Subflow definition not loaded')
-              );
-              continue;
-            }
-            setExecutingNodeId(node.id);
-            setNodeExecutionStatus(node.id, 'running');
-            const subflowStartTime = Date.now();
-            try {
-              const subflowInputs: Record<string, unknown> = {};
-              for (const edge of edges.filter((e) => e.target === node.id)) {
-                const sourceOutput = nodeOutputs.get(edge.source);
-                if (sourceOutput && edge.targetHandle) {
-                  subflowInputs[edge.targetHandle] = pickValue(
-                    sourceOutput,
-                    edge.sourceHandle,
-                    edge.targetHandle
-                  );
-                }
-              }
-              const def = subflowData.flowDefinition;
-              const outputNodeIds = subflowData.subflowConfig.outputs.map((o) => o.id);
-              const result = await executeSubflow(
-                def.nodes.map((n) => ({
-                  id: n.id,
-                  type: n.type || 'unknown',
-                  data: { code: n.data.code, value: n.data.value, label: n.data.label },
-                })),
-                def.edges.map((e) => ({
-                  id: e.id,
-                  source: e.source,
-                  target: e.target,
-                  sourceHandle: e.sourceHandle,
-                  targetHandle: e.targetHandle,
-                })),
-                subflowInputs,
-                outputNodeIds
-              );
-              if (!result.success) throw new Error(result.error?.message || 'Subflow failed');
-              let subflowResult: Record<string, unknown> = {};
-              if (result.schematics && Object.keys(result.schematics).length > 0) {
-                for (const [key, value] of Object.entries(result.schematics)) {
-                  if (value) subflowResult[key] = value;
-                }
-              } else {
-                subflowResult = result.outputs;
-              }
-              if (Object.keys(subflowResult).length === 1 && !('default' in subflowResult)) {
-                subflowResult['default'] = subflowResult[Object.keys(subflowResult)[0]];
-              }
-              nodeOutputs.set(node.id, subflowResult);
-              const subflowTime = result.executionTime || Date.now() - subflowStartTime;
-              setNodeExecutionStatus(node.id, 'completed', subflowResult, undefined, subflowTime);
-            } catch (err) {
-              setNodeExecutionStatus(node.id, 'error', undefined, parseExecutionError(err as Error));
-              break;
-            }
-            continue;
-          }
-        }
-
-        addExecutionLog('[OK] Run complete');
-      } catch (error) {
-        const execError = parseExecutionError(error as Error);
-        addExecutionLog(`[ERROR] ${execError.message}`);
-        for (const node of nodes.filter((n) => n.type === 'code')) {
-          setNodeExecutionStatus(node.id, 'error', undefined, execError);
-        }
-      } finally {
-        setIsExecuting(false);
-        setExecutingNodeId(null);
-      }
-    },
-    [
-      nodes,
-      edges,
-      setIsExecuting,
-      clearExecutionLogs,
-      addExecutionLog,
-      setNodeExecutionStatus,
-      setExecutingNodeId,
-      executeScript,
-      executeSubflow,
-      getExecutionOrder,
-      resolveNodeCode,
-      workerClient,
-    ]
-  );
-
-  // Ref so runUnifiedFlow (declared earlier) can invoke the legacy executor.
-  const runSubflowLegacyRef = useRef<((onlyStale: boolean) => Promise<void>) | null>(null);
-  useEffect(() => {
-    runSubflowLegacyRef.current = runSubflowLegacy;
-  }, [runSubflowLegacy]);
 
   // Listen for live execution triggers (execution mode 'live'). Triggers that
   // land mid-run are NOT dropped: they set a pending flag and re-run once the

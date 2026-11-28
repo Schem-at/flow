@@ -24,6 +24,7 @@ import {
 } from 'nucleation/script';
 import { loadedNucleationModule, initializeSchematicProvider } from '../utils/schematic.js';
 import { isNativeSchematic, nativeValueType } from '../utils/native-values.js';
+import { encodeWireBlob, createZipArchive } from '../serialization/index.js';
 import { isSchematicData } from '../types/index.js';
 import { base64ToBytes, bytesToBase64 } from '../utils/base64.js';
 import type { ContextProviders } from './SynthaseService.js';
@@ -898,6 +899,9 @@ function __hasUint8Array(v, depth) {
   }
   return false;
 }
+async function __export_value(value, format, filename) {
+  return __flow.exportValue(__encodeForHost(value, 0), String(format || "schem"), String(filename || "output"));
+}
 async function __node_memo(nodeId, codeHash, inputVal, fn) {
   const safeIn = __memoSafeInput(inputVal, 0);
   const hit = __flow.cacheLookup(nodeId, codeHash, safeIn);
@@ -1142,11 +1146,68 @@ export async function executeInPsychoscript(
           : typeof bytes === 'string'
             ? base64ToBytes(bytes)
             : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
+      const fmt = String(format ?? '').toLowerCase();
       const native =
-        String(format ?? '').toLowerCase() === 'litematic'
-          ? nuc.Schematic.fromLitematic(arr)
-          : nuc.Schematic.fromData(arr);
+        fmt === 'snapshot' && typeof nuc.Schematic.fromSnapshot === 'function'
+          ? nuc.Schematic.fromSnapshot(arr)
+          : fmt === 'litematic'
+            ? nuc.Schematic.fromLitematic(arr)
+            : fmt === 'mcstructure' && typeof nuc.Schematic.fromMcstructure === 'function'
+              ? nuc.Schematic.fromMcstructure(arr)
+              : nuc.Schematic.fromData(arr);
       return session.registerSchematic(native);
+    }),
+    exportValue: Host.fn(([rawValue, rawFormat, rawFilename]) => {
+      session.flushAll();
+      const format = String(rawFormat ?? 'schem').toLowerCase().replace(/^\./, '');
+      const baseName = String(rawFilename ?? 'output').replace(/\.[^/.]+$/, '') || 'output';
+      const value = rehydrateOutputsFromVm(rawValue, session);
+
+      if (format === 'zip') {
+        const entries: Array<{ name: string; bytes: Uint8Array }> = [];
+        if (Array.isArray(value)) {
+          value.forEach((item, idx) => {
+            if (item && typeof item === 'object' && 'name' in (item as object) && 'value' in (item as object)) {
+              const e = item as { name: string; value: unknown; format?: string };
+              const blob = encodeWireBlob(e.value, { format: e.format, name: e.name });
+              entries.push({ name: e.name.includes('.') ? e.name : blob.filename || e.name, bytes: blob.bytes });
+            } else {
+              const blob = encodeWireBlob(item, { name: `item_${idx}` });
+              entries.push({ name: blob.filename || `item_${idx}.${blob.format}`, bytes: blob.bytes });
+            }
+          });
+        } else if (value && typeof value === 'object' && !isNativeSchematic(value) && !nativeValueType(value)) {
+          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+            if (v === undefined || v === null) continue;
+            const extMatch = /\.([a-zA-Z0-9]+)$/.exec(k);
+            const blob = encodeWireBlob(v, {
+              format: extMatch ? extMatch[1] : undefined,
+              name: k.replace(/\.[^/.]+$/, ''),
+            });
+            entries.push({ name: extMatch ? k : blob.filename || `${k}.${blob.format}`, bytes: blob.bytes });
+          }
+        } else {
+          const blob = encodeWireBlob(value, { name: baseName });
+          entries.push({ name: blob.filename || `${baseName}.${blob.format}`, bytes: blob.bytes });
+        }
+        const zipBytes = createZipArchive(entries);
+        return {
+          format: 'zip',
+          filename: `${baseName}.zip`,
+          data: zipBytes,
+          base64: bytesToBase64(zipBytes),
+          metadata: { name: `${baseName}.zip`, files: entries.map((e) => e.name), byteLength: zipBytes.byteLength },
+        };
+      }
+
+      const blob = encodeWireBlob(value, { format, name: baseName });
+      return {
+        format: blob.format,
+        filename: blob.filename || `${baseName}.${blob.format}`,
+        data: blob.bytes,
+        base64: bytesToBase64(blob.bytes),
+        metadata: { name: blob.filename || `${baseName}.${blob.format}`, ...blob.meta },
+      };
     }),
     cacheLookup: Host.fn(([nodeId, codeHash, inputVal]) => {
       if (!useNodeCache) return { hit: false };

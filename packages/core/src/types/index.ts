@@ -136,12 +136,15 @@ export interface SubflowPort {
 // ============================================================================
 
 export type NodeType = 
-  | 'code'              // Synthase script execution
+  | 'code'              // Script execution
+  | 'script'            // Canonical alias for code
   | 'file_input'        // Load any supported file type
   | 'file_output'       // Export any supported file type
   | 'output'            // Generic output (subflow return value)
+  | 'export'            // Explicit format converter + multi-file .zip archive
   | 'viewer'            // Preview any data type
-  | 'subflow'           // Embedded flow (reusable node)
+  | 'preview'           // Unified compact/expanded live preview node
+  | 'subflow'           // Embedded flow (auto-lowered to group at compile)
   // Primitive inputs
   | 'static_input'      // Static value input
   | 'number_input'      // Number slider/input
@@ -168,7 +171,9 @@ export type NodeType =
   | 'group'             // Embedded subgraph with a derived boundary contract
   // Control-flow meta-nodes
   | 'switch'            // Selects one of N inputs by a numeric selector index
-  | 'map';              // Iterates a body subgraph over a list → list of results
+  | 'branch'            // Lazy conditional if/else (only runs taken branch subgraph)
+  | 'map'               // Iterates a body subgraph over a list → list of results
+  | 'repeat';           // Iteratively threads state through a body subgraph N times
 
 // ============================================================================
 // Execution Types

@@ -3,10 +3,12 @@ import {
     compileFlow,
     createDefaultRegistry,
     encodePng,
+    exportSchematicBytes,
     hashFlow,
     SynthaseService,
     toolOutputPorts,
     validateToolInputs,
+    type SchematicExportFormat,
     type ToolOutputPort,
 } from "@flow/core";
 import {
@@ -168,7 +170,7 @@ export async function executeTool(
 
 // ── outputs[] ───────────────────────────────────────────────────────────────
 
-const SCHEMATIC_FORMATS = new Set(["schem", "litematic", "schematic", "nbt"]);
+const SCHEMATIC_FORMATS = new Set(["schem", "litematic", "schematic", "nbt", "mcstructure", "snapshot"]);
 const IMAGE_FORMATS: Record<string, string> = {
     png: "png",
     jpg: "jpg",
@@ -243,7 +245,12 @@ function serializeOne(
     if (value === undefined || value === null) return null;
     if (isSchematic(value)) {
         const format = schematicFormat(port, values, graph);
-        return entry(name, "schematic", format, blocks.export(value, format).base64);
+        try {
+            const bytes = exportSchematicBytes(value, format as SchematicExportFormat);
+            return entry(name, "schematic", format, base64(bytes));
+        } catch {
+            return entry(name, "schematic", format, blocks.export(value, format).base64);
+        }
     }
     // Ports typed as native editor values (animations, simulations …) are
     // interactive previews in the editor, not files a remote caller can use.

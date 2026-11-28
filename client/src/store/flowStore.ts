@@ -110,10 +110,25 @@ export interface FlowNode extends Node {
     // each field is an INPUT port (packed into one object); for an unbundle
     // each field is an OUTPUT port (plucked off the incoming object).
     bundleFields?: Array<{ name: string }>;
-    // Group / subflow meta-node: embedded subgraph + derived boundary contract.
+    // Group / subflow / map / repeat meta-nodes: embedded subgraph + boundary contract.
     subgraph?: GroupNodeData['subgraph'];
     groupInputs?: GroupNodeData['groupInputs'];
     groupOutputs?: GroupNodeData['groupOutputs'];
+    // Branch (lazy conditional) meta-node
+    thenSubgraph?: GroupNodeData['subgraph'];
+    elseSubgraph?: GroupNodeData['subgraph'];
+    branchInputs?: GroupNodeData['groupInputs'];
+    elseInputs?: GroupNodeData['groupInputs'];
+    thenOutputs?: GroupNodeData['groupOutputs'];
+    elseOutputs?: GroupNodeData['groupOutputs'];
+    // Repeat (iterative loop) meta-node
+    defaultCount?: number;
+    maxIterations?: number;
+    // Preview node ('compact' wire tap <-> 'expanded' full viewer)
+    mode?: 'compact' | 'expanded';
+    // Export / Asset node format & filename
+    format?: string;
+    filename?: string;
     // Switch / select meta-node: number of `case` input ports (default 2).
     caseCount?: number;
     // Form meta-node: dense multi-field input form (expands to input + bundle).

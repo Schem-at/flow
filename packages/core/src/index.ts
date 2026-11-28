@@ -45,6 +45,11 @@ export {
   nextGroupId,
   isGroupNodeData,
   isMapNodeData,
+  isBranchNodeData,
+  isRepeatNodeData,
+  isExportNodeData,
+  migrateFlowToV2,
+  lowerSubflowNodes,
   type CompiledBlock,
   type CompileOptions,
   type ExtractedScriptContract,
@@ -57,12 +62,40 @@ export {
   type GroupBoundary,
   type GroupNodeData,
   type MapNodeData,
+  type BranchNodeData,
+  type RepeatNodeData,
+  type ExportNodeData,
+  type ExportFormat,
+  type MigrateOptions,
   type GroupSubgraph,
   type GroupNodeLike,
   type GroupEdge,
   type GroupResult,
   type UngroupResult,
 } from './compile/index.js';
+
+// Unified wire serialization & portable .flow ZIP bundles
+export {
+  exportSchematicBytes,
+  decodeSchematicBytes,
+  encodeGridBytes,
+  decodeGridBytes,
+  extractWireMeta,
+  encodeWireBlob,
+  decodeWireBlob,
+  isFlowWireRef,
+  isFlowWireBlob,
+  createZipArchive,
+  readZipArchive,
+  packFlowBundle,
+  unpackFlowBundle,
+  type FlowWireKind,
+  type FlowWireMeta,
+  type FlowWireRef,
+  type FlowWireBlob,
+  type SchematicExportFormat,
+  type ZipEntryInput,
+} from './serialization/index.js';
 
 // Form meta-node (dense multi-field input form; expands to input + bundle nodes)
 export {

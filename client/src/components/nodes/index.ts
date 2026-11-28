@@ -22,6 +22,10 @@ import InspectNode from './InspectNode';
 import GroupNode from './GroupNode';
 import SwitchNode from './SwitchNode';
 import MapNode from './MapNode';
+import PreviewNode from './PreviewNode';
+import BranchNode from './BranchNode';
+import RepeatNode from './RepeatNode';
+import ExportNode from './ExportNode';
 import { withNodeBoundary } from './NodeErrorBoundary';
 
 /**
@@ -39,10 +43,12 @@ const wrap = withNodeBoundary;
 export const nodeTypes = {
   // Core nodes
   code: wrap(CodeNode),
+  script: wrap(CodeNode),
 
   // Universal I/O nodes
   file_input: wrap(InputNode),
   output: wrap(OutputNode),
+  export: wrap(ExportNode),
 
   // Unified input node - handles primitive data types
   input: wrap(InputNode),
@@ -50,13 +56,15 @@ export const nodeTypes = {
   // Dense multi-field input form (expands to input + bundle nodes at compile)
   form: wrap(FormNode),
 
-  // Viewer node - accepts any input
+  // Unified preview node (compact wire tap <-> expanded 3D/image/table viewer)
+  preview: wrap(PreviewNode),
+  // Viewer node - accepts any input (expanded alias)
   viewer: wrap(ViewerNode),
 
   // Bundled binary asset (saved inside the flow)
   asset: wrap(AssetNode),
 
-  // Subflow node - embedded reusable flows
+  // Subflow node - embedded reusable flows (auto-lowered to group at compile)
   subflow: wrap(SubflowNode),
 
   // Meta / visual-tidiness nodes
@@ -75,7 +83,9 @@ export const nodeTypes = {
 
   // Control-flow meta-nodes
   switch: wrap(SwitchNode),       // selects one of N case inputs by a selector index
+  branch: wrap(BranchNode),       // lazy conditional if/else (runs only taken branch)
   map: wrap(MapNode),             // iterates a body subgraph over a list → list
+  repeat: wrap(RepeatNode),       // iterative reduce/loop over a body subgraph
 
   // Legacy support for specific input types
   static_input: wrap(InputNode),
@@ -87,10 +97,10 @@ export const nodeTypes = {
   // Legacy nodes (deprecated - use output node)
   file_output: wrap(FileOutputNode),
 
-  // Legacy schematic nodes (deprecated - use file_input/output)
+  // Legacy schematic nodes (deprecated - use file_input/output/preview)
   schematic_input: wrap(SchematicNode),
   schematic_output: wrap(SchematicNode),
   schematic_viewer: wrap(SchematicNode),
 };
 
-export { CodeNode, InputNode, OutputNode, SchematicNode, ViewerNode, FileInputNode, FileOutputNode, SubflowNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, MapNode };
+export { CodeNode, InputNode, OutputNode, ExportNode, SchematicNode, ViewerNode, PreviewNode, FileInputNode, FileOutputNode, SubflowNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, BranchNode, MapNode, RepeatNode };

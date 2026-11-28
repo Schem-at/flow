@@ -29,7 +29,10 @@ import {
   ScanEye,
   Boxes,
   GitFork,
+  GitBranch,
   Repeat,
+  RefreshCw,
+  FileArchive,
 } from 'lucide-react';
 import { useFlowStore, type FlowNode } from '../../store/flowStore';
 import { ModuleBrowser } from './ModuleBrowser';
@@ -37,6 +40,7 @@ import { features } from '../../config/features';
 import { DEFAULT_BLOCK_SOURCE, DEFAULT_BLOCK_CONTRACT, contractToIO } from '../../lib/block/io-compat';
 import { EXAMPLE_BLOCKS, EXAMPLE_BLOCK_CONTRACTS } from '../../lib/block/examples';
 import { defaultMapData } from '../../lib/makeMap';
+import { defaultBranchData, defaultRepeatData } from '../../lib/makeControlNodes';
 
 interface NodeTemplate {
   type: string;
@@ -74,10 +78,20 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         },
       },
       {
+        type: 'preview',
+        label: 'Preview',
+        Icon: ScanEye,
+        description: 'Compact wire tap or expanded 3D/image/table preview',
+        color: 'text-teal-400',
+        bg: 'bg-teal-500/10',
+        border: 'border-teal-500/20',
+        config: { mode: 'compact' },
+      },
+      {
         type: 'viewer',
         label: 'Viewer',
         Icon: Eye,
-        description: 'Preview any data type',
+        description: 'Expanded 3D/image/table preview card',
         color: 'text-pink-400',
         bg: 'bg-pink-500/10',
         border: 'border-pink-500/20',
@@ -151,10 +165,20 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         type: 'output',
         label: 'Output',
         Icon: ArrowRightFromLine,
-        description: 'Tool output with optional download',
+        description: 'Tool output with preview & download',
         color: 'text-cyan-400',
         bg: 'bg-cyan-500/10',
         border: 'border-cyan-500/20',
+      },
+      {
+        type: 'export',
+        label: 'Export',
+        Icon: FileArchive,
+        description: 'Convert format (.schem/.litematic/.png/.zip)',
+        color: 'text-emerald-400',
+        bg: 'bg-emerald-500/10',
+        border: 'border-emerald-500/20',
+        config: { format: 'schem', filename: 'output' },
       },
     ],
   },
@@ -231,6 +255,16 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         config: { caseCount: 2 },
       },
       {
+        type: 'branch',
+        label: 'Branch (If)',
+        Icon: GitBranch,
+        description: 'Lazy conditional — only runs the taken branch',
+        color: 'text-fuchsia-300',
+        bg: 'bg-fuchsia-500/10',
+        border: 'border-fuchsia-500/20',
+        config: defaultBranchData() as unknown as Record<string, unknown>,
+      },
+      {
         type: 'map',
         label: 'Map',
         Icon: Repeat,
@@ -239,6 +273,16 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         bg: 'bg-cyan-500/10',
         border: 'border-cyan-500/20',
         config: defaultMapData() as unknown as Record<string, unknown>,
+      },
+      {
+        type: 'repeat',
+        label: 'Repeat',
+        Icon: RefreshCw,
+        description: 'Iteratively thread state through a body N times',
+        color: 'text-sky-300',
+        bg: 'bg-sky-500/10',
+        border: 'border-sky-500/20',
+        config: defaultRepeatData() as unknown as Record<string, unknown>,
       },
       {
         type: 'comment',

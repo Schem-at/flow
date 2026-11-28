@@ -36,16 +36,29 @@ export {
   nextGroupId,
   isGroupNodeData,
   isMapNodeData,
+  isBranchNodeData,
+  isRepeatNodeData,
+  isExportNodeData,
   type BoundaryPort,
   type GroupBoundary,
   type GroupNodeData,
   type MapNodeData,
+  type BranchNodeData,
+  type RepeatNodeData,
+  type ExportNodeData,
+  type ExportFormat,
   type GroupSubgraph,
   type GroupNodeLike,
   type GroupEdge,
   type GroupResult,
   type UngroupResult,
 } from './group.js';
+
+export {
+  migrateFlowToV2,
+  lowerSubflowNodes,
+  type MigrateOptions,
+} from './migrate.js';
 
 export { contractToTypeScript, composeBlockSource } from './codegen.js';
 

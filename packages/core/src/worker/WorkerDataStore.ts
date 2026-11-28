@@ -7,6 +7,7 @@
  */
 
 import { nativeValueType, isNativeSchematic, nativeSchematicBytes } from '../utils/native-values.js';
+import { encodeGridBytes } from '../serialization/wire.js';
 
 import {
   type DataHandle,
@@ -198,6 +199,15 @@ export class WorkerDataStore {
 
     if (isNativeSchematic(value)) return { format: 'schem', data: nativeSchematicBytes(value), metadata: handle.metadata, handleId };
     const nativeType = nativeValueType(value);
+    if (nativeType === 'Grid2D') {
+      const g = value as { width(): number; height(): number; copyDataInto(out: Float32Array): number };
+      return {
+        format: 'binary',
+        data: encodeGridBytes(g),
+        metadata: { ...handle.metadata, nativeType: 'Grid2D', width: Number(g.width()), height: Number(g.height()) },
+        handleId,
+      };
+    }
     if (nativeType) return { format: 'json', data: JSON.stringify({ type: `Nucleation.${nativeType}`, resident: true }), metadata: handle.metadata, handleId };
 
     // Handle different data types

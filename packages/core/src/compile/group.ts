@@ -130,6 +130,91 @@ export function isGroupNodeData(data: unknown): data is GroupNodeData {
 }
 
 /**
+ * Lazy conditional branch meta-node (`branch`): unlike `switch` (which eagerly
+ * evaluates all upstream branches), `branch` compiles `thenSubgraph` and
+ * optional `elseSubgraph` as lazy async closures and ONLY executes the taken
+ * branch at runtime.
+ */
+export interface BranchNodeData {
+  label?: string;
+  thenSubgraph: GroupSubgraph;
+  elseSubgraph?: GroupSubgraph;
+  branchInputs: BoundaryPort[];
+  elseInputs?: BoundaryPort[];
+  thenOutputs: BoundaryPort[];
+  elseOutputs?: BoundaryPort[];
+  resultPort?: string;
+  expanded?: boolean;
+  [key: string]: unknown;
+}
+
+export function isBranchNodeData(data: unknown): data is BranchNodeData {
+  if (!data || typeof data !== 'object') return false;
+  const d = data as Record<string, unknown>;
+  const ts = d.thenSubgraph as { nodes?: unknown; edges?: unknown } | undefined;
+  return (
+    !!ts &&
+    Array.isArray(ts.nodes) &&
+    Array.isArray(ts.edges) &&
+    Array.isArray(d.branchInputs) &&
+    Array.isArray(d.thenOutputs)
+  );
+}
+
+/**
+ * Iterative reduce/loop meta-node (`repeat`): runs `subgraph` sequentially
+ * `count` times, threading `{ state, index, ...extraInputs }` through each
+ * step and feeding `resultPort` back as the next iteration's `state`.
+ */
+export interface RepeatNodeData {
+  label?: string;
+  subgraph: GroupSubgraph;
+  bodyInputs: BoundaryPort[];
+  bodyOutputs: BoundaryPort[];
+  resultPort?: string;
+  defaultCount?: number;
+  maxIterations?: number;
+  expanded?: boolean;
+  [key: string]: unknown;
+}
+
+export function isRepeatNodeData(data: unknown): data is RepeatNodeData {
+  if (!data || typeof data !== 'object') return false;
+  const d = data as Record<string, unknown>;
+  const sg = d.subgraph as { nodes?: unknown; edges?: unknown } | undefined;
+  return (
+    !!sg &&
+    Array.isArray(sg.nodes) &&
+    Array.isArray(sg.edges) &&
+    Array.isArray(d.bodyInputs) &&
+    Array.isArray(d.bodyOutputs)
+  );
+}
+
+export type ExportFormat =
+  | 'schem'
+  | 'litematic'
+  | 'mcstructure'
+  | 'snapshot'
+  | 'png'
+  | 'mcfunction'
+  | 'json'
+  | 'txt'
+  | 'zip';
+
+export interface ExportNodeData {
+  label?: string;
+  format: ExportFormat;
+  filename?: string;
+  [key: string]: unknown;
+}
+
+export function isExportNodeData(data: unknown): data is ExportNodeData {
+  if (!data || typeof data !== 'object') return false;
+  return typeof (data as Record<string, unknown>).format === 'string';
+}
+
+/**
  * Derive the boundary contract for a SELECTION of nodes within a parent flow.
  *
  * Given the parent's full edge list and the set of selected node ids:
