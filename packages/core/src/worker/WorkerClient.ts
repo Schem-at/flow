@@ -190,6 +190,20 @@ export class WorkerClient {
     this.worker.onerror = (error) => {
       console.error('Worker error:', error);
       this.state = WORKER_STATES.ERROR;
+      const err = new Error(
+        error instanceof ErrorEvent
+          ? `Worker error: ${error.message || 'script load failed'}`
+          : 'Worker error'
+      );
+      const pending = Array.from(this.pendingMessages.values());
+      this.pendingMessages.clear();
+      for (const { reject } of pending) {
+        try {
+          reject(err);
+        } catch {
+          // ignore
+        }
+      }
       this.emit('error', error);
     };
 
