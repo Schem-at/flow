@@ -165,28 +165,30 @@ function estimateValueBlocks(value: unknown, depth = 0, seen: WeakSet<object> = 
   return total;
 }
 
-/** Mark every VM schematic handle inside `outputVal` as shared (Copy-on-Write) so downstream mutations detach lazily. */
-function markVmOutputSchematicsShared(
+/** Mark every VM schematic/grid handle inside `outputVal` as shared (Copy-on-Write) so downstream mutations detach lazily. */
+function markVmOutputHandlesShared(
   value: unknown,
   session: any,
+  sharedGrids: Set<string>,
   depth = 0,
 ): void {
-  if (typeof session?.markSchematicShared !== 'function') return;
   if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return;
   if (value instanceof Uint8Array) return;
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj);
   if (keys.length === 1 && keys[0] === 'id' && typeof obj.id === 'string') {
-    if (session.schematics?.has(obj.id)) {
+    if (typeof session?.markSchematicShared === 'function' && session.schematics?.has(obj.id)) {
       session.markSchematicShared(obj.id);
+    } else if (session?.grids?.has(obj.id)) {
+      sharedGrids.add(obj.id);
     }
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) markVmOutputSchematicsShared(item, session, depth + 1);
+    for (const item of value) markVmOutputHandlesShared(item, session, sharedGrids, depth + 1);
     return;
   }
-  for (const k of keys) markVmOutputSchematicsShared(obj[k], session, depth + 1);
+  for (const k of keys) markVmOutputHandlesShared(obj[k], session, sharedGrids, depth + 1);
 }
 
 /** Snapshot host value tree for cache storage (zero-copy for CoW Schematics, defensive copy for Uint8Arrays). */
@@ -270,6 +272,7 @@ function dehydrateCachedOutputForVm(
   session: NucleationScriptSession,
   nuc: any,
   handleTokens: Map<string, string>,
+  sharedGrids: Set<string>,
   tokenPrefix: string,
   depth = 0,
 ): unknown {
@@ -286,6 +289,7 @@ function dehydrateCachedOutputForVm(
   if (ntype === 'Grid2D') {
     const id = `grd_${session.nextId++}`;
     session.grids.set(id, value);
+    sharedGrids.add(id);
     handleTokens.set(id, tokenPrefix);
     return { __nucHandle: id, __nucKind: 'grid' };
   }
@@ -309,12 +313,12 @@ function dehydrateCachedOutputForVm(
   }
   if (Array.isArray(value)) {
     return value.map((item, idx) =>
-      dehydrateCachedOutputForVm(item, session, nuc, handleTokens, `${tokenPrefix}[${idx}]`, depth + 1),
+      dehydrateCachedOutputForVm(item, session, nuc, handleTokens, sharedGrids, `${tokenPrefix}[${idx}]`, depth + 1),
     );
   }
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    out[k] = dehydrateCachedOutputForVm(v, session, nuc, handleTokens, `${tokenPrefix}.${k}`, depth + 1);
+    out[k] = dehydrateCachedOutputForVm(v, session, nuc, handleTokens, sharedGrids, `${tokenPrefix}.${k}`, depth + 1);
   }
   return out;
 }
@@ -489,6 +493,14 @@ function remapTraceErrors(value: unknown, index: LineSpanIndex): void {
 // ---------------------------------------------------------------------------
 
 const FLOW_SCRIPT_PRELUDE = `
+if (typeof Build === "function" && typeof Build.fromBytes !== "function") {
+  Build.fromBytes = (data, format) => {
+    const payload = typeof data === "string"
+      ? data
+      : (data instanceof Uint8Array ? __u8ToB64(data) : data);
+    return new Build(__flow.decodeSchematic(payload, format));
+  };
+}
 function __hydrateValue(v) {
   if (v === null || v === undefined || typeof v !== "object") return v;
   if (v.__nucHandle) {
@@ -668,17 +680,38 @@ const Table = {
     return [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\\n");
   },
 };
+function __u8ToB64(bytes) {
+  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += A[a >> 2] + A[((a & 3) << 4) | (b >> 4)]
+      + (i + 1 < bytes.length ? A[((b & 15) << 2) | (c >> 6)] : "=")
+      + (i + 2 < bytes.length ? A[c & 63] : "=");
+  }
+  return out;
+}
+function __encodeForHost(v, depth) {
+  if (depth > 20 || v === null || v === undefined || typeof v !== "object") return v;
+  if (v instanceof Uint8Array) return { __flowBytesB64: __u8ToB64(v) };
+  if (Array.isArray(v)) return v.map((item) => __encodeForHost(item, depth + 1));
+  const out = {};
+  for (const k of Object.keys(v)) out[k] = __encodeForHost(v[k], depth + 1);
+  return out;
+}
 const Blocks = {
-  image: (file, width) => __flow.blocksImage(file, width),
+  image: (file, width) => __flow.blocksImage(__encodeForHost(file, 0), width),
   skin: (username) => __flow.blocksSkin(username),
   palette: (choice) => new Palette(__flow.blocksPalette(choice)),
-  pixelArt: (image, palette, opts) => new Build(__flow.blocksPixelArt(image, palette instanceof Palette ? palette.id : palette, opts)),
+  pixelArt: (image, palette, opts) => new Build(__flow.blocksPixelArt(__encodeForHost(image, 0), palette instanceof Palette ? palette.id : palette, opts)),
 };
 const Bytes = {
   fromBase64: (b64) => __flow.bytesFromBase64(String(b64 ?? "")),
-  toBase64: (bytes) => __flow.bytesToBase64(bytes),
+  toBase64: (bytes) => (bytes instanceof Uint8Array ? __u8ToB64(bytes) : __flow.bytesToBase64(bytes)),
   fromUtf8: (text) => __flow.bytesFromUtf8(String(text ?? "")),
-  toUtf8: (bytes) => __flow.bytesToUtf8(bytes),
+  toUtf8: (bytes) => (bytes instanceof Uint8Array ? __flow.bytesToUtf8(__u8ToB64(bytes), true) : __flow.bytesToUtf8(bytes, false)),
   fromHex: (hex) => {
     const clean = String(hex ?? "").replace(/[^0-9a-fA-F]/g, "");
     const out = new Uint8Array(Math.floor(clean.length / 2));
@@ -841,11 +874,38 @@ class McfunctionBuilder {
   toString() { return this._lines.join("\\n") + "\\n"; }
 }
 const Mcfunction = { builder: () => new McfunctionBuilder() };
+function __memoSafeInput(v, depth) {
+  if (depth > 12 || v === null || v === undefined || typeof v !== "object") return v;
+  if (v instanceof Uint8Array) {
+    let h = 2166136261;
+    for (let i = 0; i < v.length; i++) {
+      h ^= v[i];
+      h = Math.imul(h, 16777619);
+    }
+    return { __u8Sig: v.length + ":" + (h >>> 0).toString(36) };
+  }
+  if (Array.isArray(v)) return v.map((item) => __memoSafeInput(item, depth + 1));
+  const out = {};
+  for (const k of Object.keys(v)) out[k] = __memoSafeInput(v[k], depth + 1);
+  return out;
+}
+function __hasUint8Array(v, depth) {
+  if (depth > 12 || v === null || v === undefined || typeof v !== "object") return false;
+  if (v instanceof Uint8Array) return true;
+  if (Array.isArray(v)) return v.some((item) => __hasUint8Array(item, depth + 1));
+  for (const k of Object.keys(v)) {
+    if (__hasUint8Array(v[k], depth + 1)) return true;
+  }
+  return false;
+}
 async function __node_memo(nodeId, codeHash, inputVal, fn) {
-  const hit = __flow.cacheLookup(nodeId, codeHash, inputVal);
+  const safeIn = __memoSafeInput(inputVal, 0);
+  const hit = __flow.cacheLookup(nodeId, codeHash, safeIn);
   if (hit && hit.hit) return __hydrateValue(hit.value);
   const out = await fn();
-  __flow.cacheStore(nodeId, codeHash, inputVal, out);
+  if (!__hasUint8Array(out, 0)) {
+    __flow.cacheStore(nodeId, codeHash, safeIn, out);
+  }
   return out;
 }
 const __hostNow = () => __flow.now();
@@ -972,21 +1032,34 @@ function rehydrateOutputsFromVm(
     if (session.sims.has(id)) return session.getSim(id);
     if (session.palettes.has(id)) return session.getPalette(id);
   }
+  // Encoded VM Uint8Array (`{ __flowBytesB64 }`) -> real Uint8Array
+  if (keys.length === 1 && keys[0] === '__flowBytesB64' && typeof obj.__flowBytesB64 === 'string') {
+    return base64ToBytes(obj.__flowBytesB64);
+  }
   // McfunctionBuilder returned directly as `{ _lines: [...] }` -> string
   if (keys.length === 1 && keys[0] === '_lines' && Array.isArray(obj._lines)) {
     return (obj._lines as string[]).join('\n') + '\n';
   }
-  // Image returned as `{ width, height, data: Uint8Array }` -> normalize to Uint8ClampedArray for viewers
+  // Image returned as `{ width, height, data: Uint8Array | { __flowBytesB64 } }` -> normalize to Uint8ClampedArray for viewers
   if (
     typeof obj.width === 'number' &&
     typeof obj.height === 'number' &&
-    obj.data instanceof Uint8Array
+    obj.data &&
+    typeof obj.data === 'object'
   ) {
-    return {
-      width: obj.width,
-      height: obj.height,
-      data: new Uint8ClampedArray(obj.data.buffer, obj.data.byteOffset, obj.data.byteLength),
-    };
+    const rawData =
+      obj.data instanceof Uint8Array
+        ? obj.data
+        : typeof (obj.data as { __flowBytesB64?: unknown }).__flowBytesB64 === 'string'
+          ? base64ToBytes((obj.data as { __flowBytesB64: string }).__flowBytesB64)
+          : null;
+    if (rawData) {
+      return {
+        width: obj.width,
+        height: obj.height,
+        data: new Uint8ClampedArray(rawData.buffer, rawData.byteOffset, rawData.byteLength),
+      };
+    }
   }
 
   if (Array.isArray(value)) {
@@ -1035,6 +1108,20 @@ export async function executeInPsychoscript(
   const schematiHost = contextProviders.Schemati as Record<string, any> | undefined;
 
   const { __nuc } = buildPsychoscriptGlobals(session, Host as any, { onAsk: options.onAsk });
+  const sharedGrids = new Set<string>();
+  // CoW guard for Grid.set(): detach a memoized Grid2D before mutating a cell.
+  __nuc.gridSet = Host.fn(([id, x, z, v]) => {
+    const gid = String(id);
+    if (sharedGrids.has(gid)) {
+      const cur = session.getGrid(gid) as { scaleOffset?: (m: number, a: number) => unknown };
+      if (typeof cur.scaleOffset === 'function') {
+        session.grids.set(gid, cur.scaleOffset(1, 0));
+      }
+      sharedGrids.delete(gid);
+    }
+    const g = session.getGrid(gid) as { set(x: number, z: number, v: number): boolean };
+    return Boolean(g.set(Number(x), Number(z), Number(v)));
+  });
 
   const hostNowFn =
     typeof contextProviders.__hostNow === 'function'
@@ -1047,6 +1134,20 @@ export async function executeInPsychoscript(
 
   const __flow = {
     getInputs: Host.fn(() => vmInputs),
+    decodeSchematic: Host.fn(([bytes, format]) => {
+      if (!nuc?.Schematic) throw Host.fail('Unavailable', 'Nucleation WASM is not loaded');
+      const arr =
+        bytes instanceof Uint8Array
+          ? bytes
+          : typeof bytes === 'string'
+            ? base64ToBytes(bytes)
+            : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
+      const native =
+        String(format ?? '').toLowerCase() === 'litematic'
+          ? nuc.Schematic.fromLitematic(arr)
+          : nuc.Schematic.fromData(arr);
+      return session.registerSchematic(native);
+    }),
     cacheLookup: Host.fn(([nodeId, codeHash, inputVal]) => {
       if (!useNodeCache) return { hit: false };
       const id = String(nodeId);
@@ -1063,6 +1164,7 @@ export async function executeInPsychoscript(
         session,
         nuc,
         handleTokens,
+        sharedGrids,
         entry.contentToken,
       );
       return { hit: true, value: dehydrated };
@@ -1087,9 +1189,7 @@ export async function executeInPsychoscript(
         }
         return false;
       }
-      if (cowSupported) {
-        markVmOutputSchematicsShared(outputVal, session);
-      }
+      markVmOutputHandlesShared(outputVal, session, sharedGrids);
       const snapshot = snapshotValueForCache(rehydrated, nuc, cowSupported);
       const contentToken = `m${nodeMemoCounter++}`;
       tagVmOutputHandles(outputVal, handleTokens, contentToken);
@@ -1145,8 +1245,12 @@ export async function executeInPsychoscript(
       return bytesToBase64(arr);
     }),
     bytesFromUtf8: Host.fn(([text]) => textEncoder.encode(String(text ?? ''))),
-    bytesToUtf8: Host.fn(([bytes]) => {
-      const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
+    bytesToUtf8: Host.fn(([bytes, isB64]) => {
+      const arr = isB64 && typeof bytes === 'string'
+        ? base64ToBytes(bytes)
+        : bytes instanceof Uint8Array
+          ? bytes
+          : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
       return textDecoder.decode(arr);
     }),
     gridToRgba: Host.fn(([gridId, paletteName]) => {
@@ -1247,7 +1351,8 @@ export async function executeInPsychoscript(
     blocksImage: Host.fn(
       async ([file, width]) => {
         if (!blocksHost?.image) throw Host.fail('Unavailable', 'Blocks.image is not available in this environment');
-        return await blocksHost.image(file, width);
+        const decoded = rehydrateOutputsFromVm(file, session);
+        return await blocksHost.image(decoded, width);
       },
       { type: 'async' },
     ),
@@ -1274,7 +1379,8 @@ export async function executeInPsychoscript(
       return id;
     }),
     blocksPixelArt: Host.fn(([image, palId, opts]) => {
-      if (!image || !image.data || !image.width || !image.height) {
+      const decImage = rehydrateOutputsFromVm(image, session) as { width?: number; height?: number; data?: Uint8Array | Uint8ClampedArray | number[] } | null;
+      if (!decImage || !decImage.data || !decImage.width || !decImage.height) {
         throw Host.fail('InvalidArgument', 'Blocks.pixelArt requires an image { width, height, data }');
       }
       if (!nuc) throw Host.fail('Unavailable', 'Nucleation WASM is not loaded');
@@ -1297,11 +1403,16 @@ export async function executeInPsychoscript(
           : ditherStr === 'bayer' || ditherStr === 'bayer4'
             ? nuc.ImageDither.Bayer4
             : nuc.ImageDither.FloydSteinberg;
-      const bytes = image.data instanceof Uint8Array ? image.data : Uint8Array.from(image.data);
+      const raw = decImage.data;
+      const bytes = raw instanceof Uint8Array
+        ? raw
+        : ArrayBuffer.isView(raw)
+          ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+          : Uint8Array.from(raw);
       const schem = pal.quantizeRgbaToSchematic(
         bytes,
-        Number(image.width),
-        Number(image.height),
+        Number(decImage.width),
+        Number(decImage.height),
         orientation,
         dither,
         Number(o.alphaThreshold ?? 128),
@@ -1319,7 +1430,7 @@ export async function executeInPsychoscript(
   });
 
   // Assemble the confined program: Nucleation prelude + Flow prelude + compiled block/flow runner.
-  const fullProgram = `${SCRIPT_PRELUDE}\n${FLOW_SCRIPT_PRELUDE}\nconst __entry = ${functionCode};\nconst __hydrated = __hydrateValue(__flow.getInputs());\nreturn await __entry(__hydrated);\n`;
+  const fullProgram = `${SCRIPT_PRELUDE}\n${FLOW_SCRIPT_PRELUDE}\nconst __entry = ${functionCode};\nconst __hydrated = __hydrateValue(__flow.getInputs());\nreturn __encodeForHost(await __entry(__hydrated), 0);\n`;
   const { compiled, lineIndex } = getOrCompileProgram(runtime as any, fullProgram);
 
   const prog = runtime.program(compiled as any);

@@ -1022,6 +1022,32 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   exportFlow: () => {
     const state = get();
+    const toBase64 = (bytes: Uint8Array): string => {
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    };
+    const sanitizeNodeData = (raw: Record<string, unknown>): Record<string, unknown> => {
+      const fileData = raw.fileData as Record<string, unknown> | undefined;
+      if (!fileData || typeof fileData !== 'object') return raw;
+      const d = fileData.data;
+      if (d instanceof Uint8Array || ArrayBuffer.isView(d) || d instanceof ArrayBuffer) {
+        const bytes =
+          d instanceof Uint8Array
+            ? d
+            : d instanceof ArrayBuffer
+              ? new Uint8Array(d)
+              : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+        const { data: _drop, ...restFile } = fileData;
+        return {
+          ...raw,
+          fileData: { ...restFile, base64: typeof fileData.base64 === 'string' ? fileData.base64 : toBase64(bytes) },
+        };
+      }
+      return raw;
+    };
     return {
       id: state.flowId || uuid(),
       name: state.flowName,
@@ -1031,7 +1057,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         id: node.id,
         type: node.type as NodeData['type'],
         position: node.position,
-        data: node.data,
+        data: sanitizeNodeData(node.data as Record<string, unknown>),
       })),
       edges: state.edges.map((edge) => ({
         id: edge.id,

@@ -20,6 +20,9 @@
     "./renderer": {
       "types": "./renderer/index.d.ts",
       "default": "./renderer/index.mjs"
+    },
+    "./variants": {
+      "default": "./variants.mjs"
     }
   },
   "files": [
@@ -29,7 +32,9 @@
     "veneer/",
     "nucleation.wasm",
     "diplomat.config.mjs",
-    "renderer/"
+    "renderer/",
+    "variants/",
+    "variants.mjs"
   ],
   "engines": {
     "node": ">=18"

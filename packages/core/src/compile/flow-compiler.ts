@@ -766,13 +766,13 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       lines.push(`// ── asset: ${node.data.label || asset.name || node.id} ──`);
       if (asset.assetKind === 'image') {
         lines.push(
-          `const ${assetVar.get(node.id)} = (function () { const b = __b64(${literal(asset.base64)}); return { width: ${literal(asset.width)}, height: ${literal(asset.height)}, data: new Uint8ClampedArray(b.buffer, b.byteOffset, b.byteLength) }; })();`
+          `const ${assetVar.get(node.id)} = (function () { const b = __b64(${literal(asset.base64)}); return { width: ${literal(asset.width)}, height: ${literal(asset.height)}, data: typeof Uint8ClampedArray !== "undefined" ? new Uint8ClampedArray(b.buffer, b.byteOffset, b.byteLength) : b }; })();`
         );
       } else if (asset.assetKind === 'schematic') {
-        // Rehydrate to a live wrapper using the ambient Schematic class —
-        // baked consts never pass through processInputSchematics.
+        // Rehydrate to a live Build (Psychoscript — decode base64 on trusted host)
+        // or compat Schematic wrapper — baked consts never pass through dehydrateInputsForVm.
         lines.push(
-          `const ${assetVar.get(node.id)} = (function () { const s = new Schematic(); s.from_data(__b64(${literal(asset.base64)})); return s; })();`
+          `const ${assetVar.get(node.id)} = (function () { if (typeof Build !== "undefined" && typeof Build.fromBytes === "function") return Build.fromBytes(${literal(asset.base64)}, ${literal(asset.format)}); const s = new Schematic(); s.from_data(__b64(${literal(asset.base64)})); return s; })();`
         );
       } else {
         lines.push(

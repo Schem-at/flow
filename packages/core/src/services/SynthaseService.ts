@@ -9,7 +9,6 @@
 import { isNativeSchematic } from '../utils/native-values.js';
 import type { ExecutionResult, IODefinition } from '../types/index.js';
 import { EXECUTION_LIMITS } from '../utils/constants.js';
-import { processInputSchematics } from '../utils/schematic.js';
 import { compileBlock, extractScriptContract, isSimpleScriptSource } from '../compile/index.js';
 import { executeInPsychoscript } from './PsychoscriptRuntime.js';
 
@@ -64,13 +63,13 @@ export class SynthaseService {
 
     try {
       const startTime = performance.now();
-      const processedInputs = await processInputSchematics(inputs);
-
       const compiled = compileBlock(scriptContent);
 
+      // PsychoscriptRuntime.dehydrateInputsForVm decodes SchematicData directly
+      // into native Nucleation handles with content hashes (no redundant compat wrap).
       const result = (await executeInPsychoscript(
         compiled.functionCode,
-        processedInputs,
+        inputs,
         this.contextProviders,
         { timeout, signal, useNodeCache }
       )) as Record<string, unknown>;

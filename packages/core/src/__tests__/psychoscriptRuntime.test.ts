@@ -621,4 +621,106 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
 
     workerDataStore.clear();
   });
+
+  it('runs bundled schematic & image asset nodes cleanly in Psychoscript and guards memoized Grids with CoW', async () => {
+    clearNodeMemoCache();
+    const service = new SynthaseService();
+
+    // Create a small real .schem payload to embed in an asset node.
+    const seedRes = await service.executeScript(`
+      const b = Build.create("embedded");
+      b.box(0, 0, 0, 1, 1, 1, "stone");
+      return b;
+    `);
+    const seedB64 = (seedRes.result as any).output.toSchematicB64();
+    // 2x2 RGBA image (16 bytes)
+    const imgBytes = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+    const imgB64 = btoa(String.fromCharCode(...imgBytes));
+
+    const assetFlow = {
+      nodes: [
+        {
+          id: 'a_schem',
+          type: 'asset',
+          data: { label: 'Seed Schem', assetKind: 'schematic', format: 'schem', base64: seedB64 },
+        },
+        {
+          id: 'a_img',
+          type: 'asset',
+          data: { label: 'Seed Img', assetKind: 'image', format: 'rgba', width: 2, height: 2, base64: imgB64 },
+        },
+        {
+          id: 'c1',
+          type: 'code',
+          data: {
+            label: 'Use Assets',
+            code: `
+              const s = input.build("s");
+              const img = input.image("img");
+              s.set(3, 0, 0, "gold_block");
+              return { blocks: s.blockCount(), px: img.width * img.height, r0: img.data[0] };
+            `,
+          },
+        },
+        { id: 'o1', type: 'output', data: { label: 'blocks' } },
+        { id: 'o2', type: 'output', data: { label: 'px' } },
+        { id: 'o3', type: 'output', data: { label: 'r0' } },
+      ],
+      edges: [
+        { source: 'a_schem', sourceHandle: 'output', target: 'c1', targetHandle: 's' },
+        { source: 'a_img', sourceHandle: 'output', target: 'c1', targetHandle: 'img' },
+        { source: 'c1', sourceHandle: 'blocks', target: 'o1', targetHandle: 'input' },
+        { source: 'c1', sourceHandle: 'px', target: 'o2', targetHandle: 'input' },
+        { source: 'c1', sourceHandle: 'r0', target: 'o3', targetHandle: 'input' },
+      ],
+    };
+
+    const compiledAsset = compileFlow(assetFlow, { trace: true });
+    const assetRes = await service.executeScript(compiledAsset.source, {});
+    expect(assetRes.success).toBe(true);
+    expect((assetRes.result as any).__outputs).toEqual({ blocks: 9, px: 4, r0: 255 });
+
+    // Grid CoW: mutating a memoized upstream Grid via grid.set() must not corrupt cached Grid!
+    const gridFlow = {
+      nodes: [
+        { id: 'v', type: 'number_input', data: { label: 'v', value: 10 } },
+        {
+          id: 'g1',
+          type: 'code',
+          data: {
+            label: 'Make Grid',
+            code: `return Grid.create(4, 4, 1);`,
+          },
+        },
+        {
+          id: 'g2',
+          type: 'code',
+          data: {
+            label: 'Mutate Grid',
+            code: `
+              const g = input.grid("g");
+              const v = input.number("v", 10);
+              const before = g.get(0, 0);
+              g.set(0, 0, v);
+              return { before, after: g.get(0, 0) };
+            `,
+          },
+        },
+        { id: 'out', type: 'output', data: { label: 'res' } },
+      ],
+      edges: [
+        { source: 'g1', sourceHandle: 'output', target: 'g2', targetHandle: 'g' },
+        { source: 'v', sourceHandle: 'output', target: 'g2', targetHandle: 'v' },
+        { source: 'g2', sourceHandle: 'before', target: 'out', targetHandle: 'input' },
+      ],
+    };
+    const compiledGrid = compileFlow(gridFlow, { trace: true });
+    const gr1 = await service.executeScript(compiledGrid.source, { v: 99 });
+    expect(gr1.success).toBe(true);
+    expect((gr1.result as any).__trace.g2.value).toEqual({ before: 1, after: 99 });
+    // Run 2 with different `v` hits g1's cached Grid: `before` MUST still be 1 (not 99!).
+    const gr2 = await service.executeScript(compiledGrid.source, { v: 42 });
+    expect(gr2.success).toBe(true);
+    expect((gr2.result as any).__trace.g2.value).toEqual({ before: 1, after: 42 });
+  });
 });

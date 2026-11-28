@@ -396,8 +396,7 @@ export async function schematicDataToWrapper(schematicData: SchematicData): Prom
   if (schematicData.data instanceof Uint8Array) {
     binaryData = schematicData.data;
   } else if (typeof schematicData.data === 'string') {
-    // Handle base64 or other string encodings if needed
-    binaryData = new TextEncoder().encode(schematicData.data);
+    binaryData = b64ToBytes(schematicData.data);
   } else {
     throw new Error('Invalid schematic data format');
   }
