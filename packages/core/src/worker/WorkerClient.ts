@@ -242,6 +242,9 @@ export class WorkerClient {
     inputs: Record<string, unknown> = {},
     options: { timeout?: number; returnHandles?: boolean } = {}
   ): Promise<ExecutionResult> {
+    if (this.state === WORKER_STATES.INITIALIZING) {
+      await this.waitForReady();
+    }
     if (this.state !== WORKER_STATES.READY) {
       throw new Error(`Worker not ready. Current state: ${this.state}`);
     }
@@ -292,6 +295,9 @@ export class WorkerClient {
     outputNodeIds: string[],
     options: { timeout?: number } = {}
   ): Promise<SubflowResult> {
+    if (this.state === WORKER_STATES.INITIALIZING) {
+      await this.waitForReady();
+    }
     if (this.state !== WORKER_STATES.READY) {
       throw new Error(`Worker not ready. Current state: ${this.state}`);
     }
