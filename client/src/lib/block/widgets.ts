@@ -92,17 +92,61 @@ export function parseInputWidgets(source: string): InputWidget[] {
     }
   }
 
+  // Simple Script Node inline `input.<kind>('name', ...)` calls
+  const INPUT_CALL_RE = /\binput\.(slider|number|int|float|toggle|bool|boolean|block|text|string|choice|select)\s*\(\s*['"`]([^'"`]+)['"`]([^)]*)\)/g;
+  while ((m = INPUT_CALL_RE.exec(source)) !== null) {
+    const [, method, name, rest] = m;
+    const kind: WidgetKind =
+      method === 'slider'
+        ? 'slider'
+        : method === 'number' || method === 'int' || method === 'float'
+          ? 'number'
+          : method === 'toggle' || method === 'bool' || method === 'boolean'
+            ? 'toggle'
+            : method === 'block'
+              ? 'block'
+              : method === 'choice' || method === 'select'
+                ? 'enum'
+                : 'text';
+    const w: InputWidget = { name, kind, declStart: m.index };
+    if (kind === 'slider' || kind === 'number') {
+      w.min = readNumber(rest, 'min');
+      w.max = readNumber(rest, 'max');
+      w.step = readNumber(rest, 'step');
+      w.default = readNumber(rest, 'default') ?? w.min ?? 0;
+    } else if (kind === 'toggle') {
+      w.default = readBool(rest, 'default') ?? /,\s*true\b/.test(rest);
+    } else if (kind === 'enum') {
+      const options = rest.match(/['"]([^'"]+)['"]/g)?.map((s) => s.slice(1, -1)) ?? [];
+      if (options.length) {
+        w.options = options;
+        w.default = options[0];
+      }
+    } else {
+      const strMatch = readString(rest, 'default') ?? /,\s*['"]([^'"]+)['"]/.exec(rest)?.[1];
+      w.default = strMatch ?? '';
+    }
+    out.push(w);
+  }
+
   return out.sort((a, b) => a.declStart - b.declStart);
 }
 
 /**
- * Locate each positional input's declaration in `generate(a: T, b: T, …)` →
- * Map<name, char-offset of the declaration start>. Used to place an inline
- * control (any type, incl. arrays/objects) under each input line. Object/legacy
- * forms return nothing for those inputs (they fall back to the docked form).
+ * Locate each inline input declaration (`input.slider('name', …)` OR positional
+ * `generate(a: T, b: T, …)`) → Map<name, char-offset of the declaration start>.
+ * Used to place an interactive control directly beneath each input line.
  */
 export function findInputDeclarations(source: string): Map<string, number> {
   const map = new Map<string, number>();
+
+  // Simple Script Node: place inline controls right beneath each `input.<kind>('name', ...)` call
+  const simpleRe = /\binput\.[A-Za-z_$][\w$]*\s*\(\s*['"`]([^'"`]+)['"`]/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = simpleRe.exec(source)) !== null) {
+    if (!map.has(sm[1])) map.set(sm[1], sm.index);
+  }
+  if (map.size > 0) return map;
 
   const decl = /(?:^|[\s;}])(?:async\s+)?function\s+generate\s*\(|(?:^|[\s;}])(?:const|let|var)\s+generate\s*=/.exec(source);
   if (!decl) return map;

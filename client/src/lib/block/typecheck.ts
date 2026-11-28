@@ -60,6 +60,8 @@ export function createBlockTypechecker(readLib: (libFileName: string) => string 
     readFile: read,
   };
   const service = ts.createLanguageService(host, ts.createDocumentRegistry());
+  // Mirror setupAmbientMonaco's diagnosticCodesToIgnore (allow top-level return/await in Simple Script Nodes).
+  const IGNORED_CODES = new Set([1108, 1308, 1378]);
   return (code: string) => {
     source = code;
     version++;
@@ -67,7 +69,7 @@ export function createBlockTypechecker(readLib: (libFileName: string) => string 
       ...service.getSyntacticDiagnostics(BLOCK_FILE),
       ...service.getSemanticDiagnostics(BLOCK_FILE),
       ...service.getSuggestionDiagnostics(BLOCK_FILE),
-    ];
+    ].filter((d) => !IGNORED_CODES.has(d.code));
     const file = service.getProgram()!.getSourceFile(BLOCK_FILE)!;
     return all.map((d) => ({
       code: d.code,

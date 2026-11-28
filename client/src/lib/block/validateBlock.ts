@@ -3,7 +3,7 @@
  * check, contract parse, and the `generate` entry-point check.
  */
 
-import type { BlockContract, IODefinition } from '@flow/core';
+import { isSimpleScriptSource, type BlockContract, type IODefinition } from '@flow/core';
 import { parseBlockSource, type ParsedBlock } from './parser';
 import { contractToIO } from './io-compat';
 
@@ -16,20 +16,26 @@ export async function validateBlockSource(code: string): Promise<BlockValidation
     return {
       status: 'invalid',
       error:
-        'Legacy script format (`export default`). Blocks now declare `type Inputs`/`type Outputs` and a top-level `function generate(inputs: Inputs): Outputs` entry, with no exports.',
+        'Legacy script format (`export default`). Write plain top-level JS with `input.*` and `return ...`, with no exports.',
     };
   }
 
   let parsed: ParsedBlock;
   try {
-    // Types ARE the contract: parse Inputs/Outputs into the descriptor tree.
+    // Simple scripts extract `input.*` + `return` via Acorn; legacy `type Inputs`/`generate` still parse via TS.
     parsed = await parseBlockSource(code);
   } catch (error) {
     return { status: 'invalid', error: `Parse error: ${(error as Error).message}` };
   }
 
-  const entryError = generateEntryError(parsed);
-  if (entryError) return { status: 'invalid', parsed, error: entryError };
+  const isSimple =
+    isSimpleScriptSource(code) &&
+    !/^\s*(?:type|interface)\s+(?:Inputs|Outputs)\b/m.test(code);
+
+  if (!isSimple) {
+    const entryError = generateEntryError(parsed);
+    if (entryError) return { status: 'invalid', parsed, error: entryError };
+  }
 
   const contract = parsed.contract;
   return { status: 'valid', parsed, contract, io: contractToIO(contract) };

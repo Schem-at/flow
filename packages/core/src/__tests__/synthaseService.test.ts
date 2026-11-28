@@ -1,48 +1,26 @@
 /**
- * End-to-end test: SynthaseService executes a v2 block source through the
- * SES compartment path with a fake (pure JS, no WASM) context provider.
+ * End-to-end tests for SynthaseService running on the Psychoscript + Nucleation runtime.
  */
 import { describe, it, expect } from 'vitest';
 import { SynthaseService } from '../services/SynthaseService.js';
 
-/** Fake nucleation-style schematic — pure JS, no WASM. */
-class FakeSchematic {
-  private blocks = new Map<string, string>();
+const makeService = () => new SynthaseService();
 
-  set_block(x: number, y: number, z: number, blockType = 'stone'): void {
-    this.blocks.set(`${x},${y},${z}`, blockType);
-  }
-
-  get_block(x: number, y: number, z: number): string | null {
-    return this.blocks.get(`${x},${y},${z}`) ?? null;
-  }
-
-  to_schematic(): Uint8Array {
-    return new Uint8Array([1, 2, 3]);
-  }
-}
-
-const makeService = () =>
-  new SynthaseService({
-    Schematic: FakeSchematic,
-    add: (a: number, b: number) => a + b,
-  });
-
-describe('SynthaseService v2 block execution (compartment path)', () => {
-  it('runs a typed block source end-to-end with ambient context', async () => {
+describe('SynthaseService (Psychoscript + Nucleation runtime)', () => {
+  it('runs a typed block source end-to-end with Build and returns a native Schematic', async () => {
     const service = makeService();
 
     const source = `
 function helper(n: number): number {
-  return add(n, 1);
+  return n + 1;
 }
 
 function generate(inputs: { a: number; b: number }) {
-  const schem = new Schematic();
-  schem.set_block(0, 0, 0, 'minecraft:stone');
+  const schem = Build.create('test');
+  schem.set(0, 0, 0, 'stone');
   return {
     sum: helper(inputs.a) + inputs.b,
-    block: schem.get_block(0, 0, 0),
+    block: schem.get(0, 0, 0),
     schem,
   };
 }
@@ -54,13 +32,12 @@ function generate(inputs: { a: number; b: number }) {
     const value = result.result as Record<string, unknown>;
     expect(value.sum).toBe(6);
     expect(value.block).toBe('minecraft:stone');
-    // Schematic detection (to_schematic) must still work downstream
     expect(result.hasSchematic).toBe(true);
     expect(result.schematics).toHaveProperty('schem');
     expect(typeof result.executionTime).toBe('number');
   });
 
-  it('denies network authority inside blocks', async () => {
+  it('denies network and host authority inside blocks', async () => {
     const service = makeService();
 
     const source = `
@@ -82,18 +59,24 @@ function generate(inputs: {}) {
     });
   });
 
-  it('enforces the timeout on hanging blocks', async () => {
+  it('rejects deadlocked promises and enforces timeout on infinite loops', async () => {
     const service = makeService();
 
-    const source = `
-function generate(inputs: {}) {
-  return new Promise(() => {});
-}
-`;
+    const deadlock = await service.executeScript(
+      `function generate() { return new Promise(() => {}); }`,
+      {},
+      { timeout: 100 },
+    );
+    expect(deadlock.success).toBe(false);
+    expect(deadlock.error?.message).toMatch(/never settle|timeout/i);
 
-    const result = await service.executeScript(source, {}, { timeout: 100 });
-    expect(result.success).toBe(false);
-    expect(result.error?.message).toMatch(/timeout/i);
+    const infiniteLoop = await service.executeScript(
+      `function generate() { while (true) {} }`,
+      {},
+      { timeout: 50 },
+    );
+    expect(infiniteLoop.success).toBe(false);
+    expect(infiniteLoop.error?.message).toMatch(/time|timeout|limit/i);
   });
 
   it('surfaces block errors as execution failures', async () => {

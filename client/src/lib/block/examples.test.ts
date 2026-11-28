@@ -6,6 +6,9 @@ import { parseBlockSource } from './parser';
 describe('EXAMPLE_BLOCKS', () => {
   it('contains the built-in examples', () => {
     expect(EXAMPLE_BLOCKS.map((b) => b.id)).toEqual([
+      'cozy-cabin',
+      'eroded-biomes',
+      'voxel-kernel-tower',
       'julia-grid',
       'schemati-search',
       'schemati-fetch',
@@ -39,9 +42,8 @@ describe('EXAMPLE_BLOCKS', () => {
         expect(parsed.warnings).toEqual([]);
         expect(Object.keys(parsed.contract.inputs).length).toBeGreaterThan(0);
         expect(Object.keys(parsed.contract.outputs).length).toBeGreaterThan(0);
-        // Accepts every supported form: standalone `type Inputs`/`type Outputs`,
-        // inline object `generate(inputs: {…})`, and positional `generate(a, b)`.
-        expect(parsed.bodyText).toMatch(/function generate\s*\(/);
+        // Accepts both Simple Script Nodes (top-level `return`) and `function generate(...)` blocks.
+        expect(parsed.bodyText).toMatch(/(function generate\s*\(|\breturn\b)/);
       });
 
       it('compiles with the core compile pipeline', () => {

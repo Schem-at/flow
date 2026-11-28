@@ -15,5 +15,5 @@
  * (and just resolves relative to this file on disk in dev).
  */
 export default {
-  wasm_path: new URL('../node_modules/nucleation/nucleation.wasm', import.meta.url).href,
+  wasm_path: new URL('./node_modules/nucleation/nucleation.wasm', import.meta.url).href,
 };

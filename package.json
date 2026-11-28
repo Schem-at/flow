@@ -6,7 +6,8 @@
     "./client",
     "./server",
     "./shared",
-    "./packages/*"
+    "./packages/*",
+    "./vendor/nucleation"
   ],
   "scripts": {
     "dev": "turbo dev --filter=client",
@@ -16,5 +17,8 @@
   },
   "devDependencies": {
     "turbo": "^2.5.5"
+  },
+  "patchedDependencies": {
+    "psychoscript@0.4.0": "patches/psychoscript@0.4.0.patch"
   }
 }

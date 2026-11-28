@@ -13,10 +13,9 @@
   },
   "dependencies": {
     "@flow/core": "workspace:*",
-    "@flow/synthase": "workspace:*",
     "drizzle-orm": "^0.36.4",
     "hono": "^4.7.11",
-    "nucleation": "^0.12.0",
+    "nucleation": "workspace:*",
     "shared": "workspace:*",
     "sharp": "^0.35.4"
   },

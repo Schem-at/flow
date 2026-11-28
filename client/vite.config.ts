@@ -63,10 +63,16 @@ export default defineConfig(({ mode }) => {
         // nucleation's `diplomat.config.mjs` computes its wasm path with
         // node:url/node:path, which doesn't bundle for the browser (and
         // wouldn't be a fetchable URL if it did) — see the shim file for why.
-        {
-          find: /^\.\/diplomat\.config\.mjs$/,
-          replacement: path.resolve(__dirname, "./nucleation-diplomat-config.browser.mjs"),
-        },
+        // Skip under Vitest (Node runtime), where nucleation's own Node config
+        // reads `nucleation.wasm` directly from disk.
+        ...(mode !== 'test' && !process.env.VITEST
+          ? [
+              {
+                find: /^\.\/diplomat\.config\.mjs$/,
+                replacement: path.resolve(__dirname, "./nucleation-diplomat-config.browser.mjs"),
+              },
+            ]
+          : []),
       ],
     },
     optimizeDeps: {

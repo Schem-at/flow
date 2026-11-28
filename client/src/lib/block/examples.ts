@@ -362,7 +362,95 @@ async function generate(inputs: Inputs): Promise<Outputs> {
 }
 `;
 
+const COZY_CABIN = `// Simple Script Node — plain JS with inline sliders & auto-batched Rust Build ops.
+const width = input.slider('width', { min: 6, max: 24, default: 10 });
+const depth = input.slider('depth', { min: 6, max: 24, default: 8 });
+const wall = input.block('wall', 'stone_bricks');
+
+const house = Build.create('cozy_cabin');
+house.box(0, 0, 0, width, 0, depth, 'oak_planks');
+house.walls(0, 1, 0, width, 5, depth, wall);
+
+for (let x = 2; x <= width - 2; x += 2) {
+  house.set(x, 3, 0, 'glass');
+  house.set(x, 3, depth, 'glass');
+}
+house.box(Math.floor(width / 2), 1, 0, Math.floor(width / 2), 2, 0, 'air');
+
+const steps = Math.floor(depth / 2);
+for (let s = 0; s <= steps; s++) {
+  house.line(0, 6 + s, s, width, 6 + s, s, 'spruce_planks');
+  house.line(0, 6 + s, depth - s, width, 6 + s, depth - s, 'spruce_planks');
+}
+return house;
+`;
+
+const ERODED_BIOMES = `// Pro Compute — 64x64 Rust thermal erosion + multi-biome terrain in milliseconds!
+const size = input.slider('size', { min: 32, max: 128, step: 16, default: 64 });
+const erosion = input.slider('erosion', { min: 0, max: 40, default: 18 });
+const height = input.slider('height', { min: 8, max: 48, default: 24 });
+const seed = input.number('seed', { default: 42 });
+
+const elev = Grid.fromField(Field.perlin2(0.045, seed, 4), size, size)
+  .normalize()
+  .erode(erosion, 0.03, 0.25)
+  .terrace(14);
+const moist = Grid.fromField(Field.perlin2(0.05, seed + 57, 3), size, size).normalize();
+
+const terrain = elev.toBiomes(moist, {
+  amplitude: height,
+  waterY: Math.round(height * 0.28),
+  biomes: [
+    { max_elev: 0.34, surface: 'sand', subsurface: 'sandstone', deep: 'stone' },
+    { min_elev: 0.78, surface: 'snow_block', subsurface: 'stone', deep: 'deepslate' },
+    { min_moist: 0.55, surface: 'moss_block', subsurface: 'dirt', deep: 'stone' },
+    { surface: 'grass_block', subsurface: 'dirt', deep: 'stone' },
+  ],
+});
+
+return terrain;
+`;
+
+const VOXEL_KERNEL_TOWER = `// Rust VoxelKernel — evaluates custom per-voxel math in compiled Rust bytecode!
+const size = input.slider('size', { min: 6, max: 24, default: 10 });
+const height = input.slider('height', { min: 8, max: 40, default: 20 });
+
+const tower = Build.create('kernel_tower');
+tower.fillExpr([0, 0, 0, size, height, size], \`
+  let edge = x == 0 || x == \${size} || z == 0 || z == \${size};
+  let corner = (x == 0 || x == \${size}) && (z == 0 || z == \${size});
+  if corner { 0 }
+  else if edge && y % 4 == 2 && (x + z) % 2 == 0 { 1 }
+  else if edge { 2 }
+  else if y == 0 || y == \${height} { 0 }
+  else { -1 }
+\`, ['obsidian', 'sea_lantern', 'deepslate_bricks']);
+
+return tower;
+`;
+
 export const EXAMPLE_BLOCKS: ExampleBlock[] = [
+  {
+    id: 'cozy-cabin',
+    name: 'Cozy Cabin (Simple Script)',
+    description:
+      'Kid-friendly zero-boilerplate script using inline sliders, Build.box/walls/line, and auto-batched loops.',
+    source: COZY_CABIN,
+  },
+  {
+    id: 'eroded-biomes',
+    name: 'Eroded Biome Island (Grid2D)',
+    description:
+      'Rust-backed Grid2D thermal erosion + multi-biome terrain materialization at native WASM speed.',
+    source: ERODED_BIOMES,
+  },
+  {
+    id: 'voxel-kernel-tower',
+    name: 'Voxel Kernel Tower (fillExpr)',
+    description:
+      'Runs custom per-voxel logic directly inside Nucleation’s compiled Rust bytecode VM.',
+    source: VOXEL_KERNEL_TOWER,
+  },
   {
     id: 'julia-grid',
     name: 'Julia Set Grid',
@@ -435,6 +523,30 @@ const FIELD_TYPE = {
  * guarded by tests asserting these equal what the parser derives.
  */
 export const EXAMPLE_BLOCK_CONTRACTS: Record<string, BlockContract> = {
+  'cozy-cabin': {
+    inputs: {
+      width: { kind: 'number', widget: 'slider', min: 6, max: 24, default: 10 },
+      depth: { kind: 'number', widget: 'slider', min: 6, max: 24, default: 8 },
+      wall: { kind: 'block', default: 'minecraft:stone_bricks' },
+    },
+    outputs: { output: { kind: 'schematic' } },
+  },
+  'eroded-biomes': {
+    inputs: {
+      size: { kind: 'number', widget: 'slider', min: 32, max: 128, step: 16, default: 64 },
+      erosion: { kind: 'number', widget: 'slider', min: 0, max: 40, default: 18 },
+      height: { kind: 'number', widget: 'slider', min: 8, max: 48, default: 24 },
+      seed: { kind: 'number', widget: 'input', default: 42 },
+    },
+    outputs: { output: { kind: 'schematic' } },
+  },
+  'voxel-kernel-tower': {
+    inputs: {
+      size: { kind: 'number', widget: 'slider', min: 6, max: 24, default: 10 },
+      height: { kind: 'number', widget: 'slider', min: 8, max: 40, default: 20 },
+    },
+    outputs: { output: { kind: 'schematic' } },
+  },
   'schemati-search': {
     inputs: {
       tag: { kind: 'string' },

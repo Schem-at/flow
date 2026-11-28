@@ -9,8 +9,12 @@ export default defineConfig({
     environment: 'jsdom',
   },
   resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-    },
+    alias: [
+      { find: '@', replacement: path.resolve(__dirname, './src') },
+      {
+        find: /^\.\/diplomat\.config\.mjs$/,
+        replacement: path.resolve(__dirname, './nucleation-diplomat-config.node.mjs'),
+      },
+    ],
   },
 });

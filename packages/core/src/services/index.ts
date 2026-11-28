@@ -6,4 +6,9 @@ export {
   type ReusableExecutor,
   type ContextProviders,
 } from './SynthaseService.js';
+export {
+  executeInPsychoscript,
+  normalizeBlockId,
+  type PsychoscriptExecuteOptions,
+} from './PsychoscriptRuntime.js';
 

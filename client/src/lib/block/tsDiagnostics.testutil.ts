@@ -67,11 +67,13 @@ export function blockDiagnostics(source: string): BlockDiagnostic[] {
   };
 
   const service = ts.createLanguageService(host, ts.createDocumentRegistry());
+  // Mirror setupAmbientMonaco's diagnosticCodesToIgnore (allow top-level return/await in Simple Script Nodes).
+  const IGNORED_CODES = new Set([1108, 1308, 1378]);
   const all = [
     ...service.getSyntacticDiagnostics(BLOCK_FILE),
     ...service.getSemanticDiagnostics(BLOCK_FILE),
     ...service.getSuggestionDiagnostics(BLOCK_FILE),
-  ];
+  ].filter((d) => !IGNORED_CODES.has(d.code));
   const sourceFile = service.getProgram()!.getSourceFile(BLOCK_FILE)!;
   return all.map((d) => ({
     code: d.code,

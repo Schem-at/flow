@@ -1,32 +1,29 @@
 import { describe, it, expect } from 'vitest';
 import { DEFAULT_BLOCK_SOURCE, DEFAULT_BLOCK_CONTRACT } from './io-compat';
 import { parseBlockSource } from './parser';
-import { blockDiagnostics, implicitAnyDiagnostics } from './tsDiagnostics.testutil';
+import { validateBlockSource } from './validateBlock';
+import { parseInputWidgets, findInputDeclarations } from './widgets';
 
-// Bug #30: the template every new code node starts from produced the editor
-// warning "Parameter 'inputs' implicitly has an 'any' type".
-describe('DEFAULT_BLOCK_SOURCE (new code node template)', () => {
-  it('the diagnostics harness does catch an untyped generate(inputs)', () => {
-    const untyped = DEFAULT_BLOCK_SOURCE.replace(/function generate\([^)]*\)[^{]*\{/, 'function generate(inputs) {');
-    expect(untyped).toContain('function generate(inputs) {');
-    expect(implicitAnyDiagnostics(untyped).map((d) => d.code)).toContain(7044);
+describe('DEFAULT_BLOCK_SOURCE (new simple script node template)', () => {
+  it('validates cleanly without any generate wrapper or TypeScript boilerplate', async () => {
+    const res = await validateBlockSource(DEFAULT_BLOCK_SOURCE);
+    expect(res.status).toBe('valid');
   });
 
-  it('has no implicit-any diagnostic in the editor', () => {
-    expect(implicitAnyDiagnostics(DEFAULT_BLOCK_SOURCE)).toEqual([]);
-  });
-
-  it('has no diagnostics at all in the editor', () => {
-    expect(blockDiagnostics(DEFAULT_BLOCK_SOURCE)).toEqual([]);
-  });
-
-  it('types generate with the declared Inputs and Outputs', () => {
-    expect(DEFAULT_BLOCK_SOURCE).toMatch(/function generate\(inputs: Inputs\): Outputs \{/);
-  });
-
-  it('still derives the same IO contract', async () => {
+  it('derives the expected IO contract directly from input.* calls and return', async () => {
     const parsed = await parseBlockSource(DEFAULT_BLOCK_SOURCE);
     expect(parsed.warnings).toEqual([]);
     expect(parsed.contract).toEqual(DEFAULT_BLOCK_CONTRACT);
+  });
+
+  it('surfaces inline widgets and declaration offsets for every input.* call', () => {
+    const widgets = parseInputWidgets(DEFAULT_BLOCK_SOURCE);
+    expect(widgets.map((w) => [w.name, w.kind])).toEqual([
+      ['size', 'slider'],
+      ['wall', 'block'],
+    ]);
+    const decls = findInputDeclarations(DEFAULT_BLOCK_SOURCE);
+    expect(decls.has('size')).toBe(true);
+    expect(decls.has('wall')).toBe(true);
   });
 });

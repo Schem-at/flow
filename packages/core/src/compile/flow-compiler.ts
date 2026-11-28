@@ -16,7 +16,7 @@ import { inputFieldType } from '../tools/fields.js';
  * needed. Cache by `hashFlow()`: recompile only when the graph changes.
  */
 
-import { stripTypes, positionalInputNames } from './index.js';
+import { stripTypes, positionalInputNames, isSimpleScriptSource, extractScriptContract } from './index.js';
 import { expandFormNodes } from './form.js';
 import { contractToTypeScript } from './codegen.js';
 import type { BlockContract, FlowType } from '../types/flow-type.js';
@@ -416,9 +416,13 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       throw new FlowCompileError(`Code node "${node.data.label || node.id}" has no source`);
     }
     if (!node.data.contract) {
-      throw new FlowCompileError(
-        `Code node "${node.data.label || node.id}" has no contract — open it in the editor once to parse it`
-      );
+      if (isSimpleScriptSource(node.data.code)) {
+        node.data.contract = extractScriptContract(node.data.code).contract;
+      } else {
+        throw new FlowCompileError(
+          `Code node "${node.data.label || node.id}" has no contract — open it in the editor once to parse it`
+        );
+      }
     }
   }
 
@@ -768,10 +772,22 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       );
     }
     lines.push(`// ── block: ${node.data.label || id} ──`);
-    lines.push(`const ${blockVar.get(id)} = (function () {`);
-    lines.push(stripped);
-    lines.push('return generate;');
-    lines.push('})();');
+    if (isSimpleScriptSource(node.data.code!)) {
+      lines.push(`const ${blockVar.get(id)} = (function () {`);
+      lines.push('return async function generate(__inputs) {');
+      lines.push('const input = __makeInput(__inputs);');
+      lines.push('const __raw = await (async () => {');
+      lines.push(stripped);
+      lines.push('})();');
+      lines.push('return __normalizeScriptReturn(__raw);');
+      lines.push('};');
+      lines.push('})();');
+    } else {
+      lines.push(`const ${blockVar.get(id)} = (function () {`);
+      lines.push(stripped);
+      lines.push('return generate;');
+      lines.push('})();');
+    }
     lines.push('');
   }
 

@@ -11,10 +11,13 @@ export { PolymeraseEngine, default as Engine, type EngineOptions } from './Engin
 // Services
 export {
   SynthaseService,
+  executeInPsychoscript,
+  normalizeBlockId,
   type SynthaseOptions,
   type ValidationResult,
   type ReusableExecutor,
   type ContextProviders,
+  type PsychoscriptExecuteOptions,
 } from './services/index.js';
 
 // Types
@@ -25,6 +28,8 @@ export {
   compileBlock,
   stripTypes,
   isBlockSource,
+  isSimpleScriptSource,
+  extractScriptContract,
   BlockCompileError,
   SYNTHASE_BASE_CONTEXT_KEYS,
   compileFlow,
@@ -40,6 +45,7 @@ export {
   isMapNodeData,
   type CompiledBlock,
   type CompileOptions,
+  type ExtractedScriptContract,
   type CompiledFlow,
   type CompileFlowOptions,
   type NodeTraceEntry,

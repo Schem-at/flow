@@ -1,6 +1,6 @@
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-const root=new URL('../node_modules/nucleation/',import.meta.url);
+const root=new URL('../client/node_modules/nucleation/',import.meta.url);
 const pkg=JSON.parse(await readFile(new URL('package.json',root),'utf8'));
 const exports=new Set(WebAssembly.Module.exports(new WebAssembly.Module(await readFile(new URL('nucleation.wasm',root)))).map(e=>e.name));
 const missing={};let checked=0;

@@ -5,7 +5,7 @@
  * heavy, so it is lazy-loaded inside parseBlockSource; never import it eagerly.
  */
 
-import type { BlockContract, FlowType } from '@flow/core';
+import { extractScriptContract, isSimpleScriptSource, type BlockContract, type FlowType } from '@flow/core';
 import type * as TS from 'typescript';
 
 export interface ParsedBlock {
@@ -75,6 +75,32 @@ interface ParseContext {
 }
 
 export async function parseBlockSource(source: string): Promise<ParsedBlock> {
+  // Fast zero-TS path for simple top-level Script nodes (`input.slider(...)` + `return ...`).
+  if (
+    isSimpleScriptSource(source) &&
+    !/^\s*(?:type|interface)\s+(?:Inputs|Outputs)\b/m.test(source)
+  ) {
+    const extracted = extractScriptContract(source);
+    const labelOf = (t: FlowType): string =>
+      t.kind === 'native' ? t.className : t.kind === 'schematic' ? 'Build' : t.kind;
+    const typeLabels = {
+      inputs: Object.fromEntries(
+        Object.entries(extracted.contract.inputs).map(([k, t]) => [k, labelOf(t)])
+      ),
+      outputs: Object.fromEntries(
+        Object.entries(extracted.contract.outputs).map(([k, t]) => [k, labelOf(t)])
+      ),
+    };
+    return {
+      contract: extracted.contract,
+      contractText: '',
+      bodyText: source.trim(),
+      warnings: extracted.warnings,
+      generateEntries: [],
+      typeLabels,
+    };
+  }
+
   const ts = await loadTs();
 
   const sourceFile = ts.createSourceFile(

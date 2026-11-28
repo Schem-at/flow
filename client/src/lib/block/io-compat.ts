@@ -149,29 +149,20 @@ export function ioToContract(io: IODefinition): BlockContract {
 /** Contract matching DEFAULT_BLOCK_SOURCE — new nodes get typed ports immediately. */
 export const DEFAULT_BLOCK_CONTRACT: BlockContract = {
   inputs: {
-    size: { kind: 'number', widget: 'slider', min: 1, max: 64, default: 8 },
-    material: { kind: 'block', default: 'minecraft:stone' },
+    size: { kind: 'number', widget: 'slider', min: 1, max: 32, default: 8 },
+    wall: { kind: 'block', default: 'minecraft:stone_bricks' },
   },
   outputs: {
-    result: { kind: 'schematic' },
+    output: { kind: 'schematic' },
   },
 };
 
-/** Default source for a freshly added code node — the v2 block format. */
-export const DEFAULT_BLOCK_SOURCE = `type Inputs = {
-  size: Slider<{ min: 1; max: 64; default: 8 }>;
-  material: Block<{ default: 'minecraft:stone' }>;
-};
+/** Default source for a freshly added Script node — zero-boilerplate JS with inline sliders. */
+export const DEFAULT_BLOCK_SOURCE = `const size = input.slider('size', { min: 1, max: 32, default: 8 });
+const wall = input.block('wall', 'stone_bricks');
 
-type Outputs = {
-  result: Schematic;
-};
-
-function generate(inputs: Inputs): Outputs {
-  const result = new Schematic();
-  for (let x = 0; x < inputs.size; x++) {
-    result.setBlock(x, 0, 0, inputs.material);
-  }
-  return { result };
-}
+const build = Build.create('house');
+build.box(0, 0, 0, size, 0, size, 'oak_planks');
+build.walls(0, 1, 0, size, 4, size, wall);
+return build;
 `;

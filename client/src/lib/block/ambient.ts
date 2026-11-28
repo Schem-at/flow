@@ -176,8 +176,34 @@ declare class Image {
   fill(r: number, g: number, b: number, a?: number): this;
 }
 
-/** Heightfield toolkit — create, transform, and materialize number[][] fields. */
+/** Heightfield + 3D SDF Field toolkit (supports both Rust Field DAG and 2D number[][] helpers). */
+declare interface RustField {
+  readonly id: string;
+  translate(dx: number, dy: number, dz: number): RustField;
+  rotate(rx: number, ry: number, rz: number): RustField;
+  scale(s: number): RustField;
+  shell(thickness: number): RustField;
+  addConst(v: number): RustField;
+  displace(noise: RustField, amp?: number): RustField;
+  union(other: RustField): RustField;
+  smoothUnion(other: RustField, k?: number): RustField;
+  subtract(other: RustField): RustField;
+  intersect(other: RustField): RustField;
+  tag(id: number): RustField;
+  voxelize(material: Material | string, opts?: { name?: string; bounds?: [number, number, number, number, number, number] }): Build;
+}
+
 declare const Field: {
+  // ── Fast Rust 3D SDF + Noise DAG (nucleation/script) ──
+  sphere(radius: number): RustField;
+  box(hx: number, hy: number, hz: number, round?: number): RustField;
+  ellipsoid(rx: number, ry: number, rz: number): RustField;
+  cylinder(radius: number, halfHeight: number): RustField;
+  torus(majorRadius: number, minorRadius: number): RustField;
+  perlin2(freq?: number, seed?: number, octaves?: number): RustField;
+  perlin3(freq?: number, seed?: number, octaves?: number): RustField;
+  expr(source: string, bounds?: [number, number, number, number, number, number]): RustField;
+  // ── 2D number[][] heightfield helpers ──
   /** width×height field filled by fn(x, z) (or a constant). */
   create(width: number, height: number, fn?: number | ((x: number, z: number) => number)): Field;
   /** width×height fractal-noise field in [0, 1] (octaves/frequency/persistence/lacunarity). */
@@ -448,8 +474,32 @@ declare const Schemati: {
   displayId(item: { shortId?: string; id?: string }): string;
 };
 
-/** 2D integer grid helper — alloc, neighbours, bounds checks, grid BFS. */
+/** Fast Rust-backed 2D heightmap/scalar grid (plus 2D JS array helpers). */
+declare interface RustGrid {
+  readonly id: string;
+  readonly width: number;
+  readonly height: number;
+  get(x: number, z: number): number;
+  set(x: number, z: number, value: number): this;
+  normalize(): RustGrid;
+  clamp(lo: number, hi: number): RustGrid;
+  scaleOffset(mul: number, add?: number): RustGrid;
+  terrace(steps: number): RustGrid;
+  blur(radius?: number): RustGrid;
+  erode(iterations?: number, talus?: number, rate?: number): RustGrid;
+  add(other: RustGrid): RustGrid;
+  sub(other: RustGrid): RustGrid;
+  mul(other: RustGrid): RustGrid;
+  min(other: RustGrid): RustGrid;
+  max(other: RustGrid): RustGrid;
+  lerp(other: RustGrid, t?: number): RustGrid;
+  toHeightmap(opts?: { amplitude?: number; baseY?: number; waterY?: number; surface?: string; subsurface?: string; deep?: string; water?: string | false }): Build;
+  toBiomes(moisture: RustGrid, opts?: { amplitude?: number; baseY?: number; waterY?: number; water?: string | false; biomes: Array<{ min_elev?: number; max_elev?: number; min_moist?: number; max_moist?: number; surface: string; subsurface?: string; deep?: string; subsurface_depth?: number }> }): Build;
+}
+
 declare const Grid: {
+  fromField(field: RustField, width: number, height: number, opts?: { minX?: number; minZ?: number; y?: number; step?: number }): RustGrid;
+  create(width: number, height: number, fill?: number): RustGrid;
   create<T>(width: number, height: number, value: T | ((x: number, z: number) => T)): T[][];
   width(grid: unknown[][]): number;
   height(grid: unknown[][]): number;
@@ -509,6 +559,97 @@ declare const Asm: {
   /** Split a value into a fixed number of bytes. */
   packBytes(value: number, byteCount: number, opts?: { endian?: 'le' | 'be' }): number[];
 };
+
+// ── Simple Script Node API (Psychoscript + Nucleation) ───────────────────────
+
+/** Declare inline controls and wireable input ports in plain JS. */
+declare const input: {
+  slider(name: string, opts?: { min?: number; max?: number; step?: number; default?: number } | number): number;
+  number(name: string, opts?: { min?: number; max?: number; step?: number; default?: number } | number): number;
+  int(name: string, opts?: { min?: number; max?: number; step?: number; default?: number } | number): number;
+  text(name: string, opts?: { default?: string; multiline?: boolean; required?: boolean } | string): string;
+  toggle(name: string, opts?: { default?: boolean } | boolean): boolean;
+  choice<T extends string | number>(name: string, options: readonly T[], defaultValue?: T): T;
+  block(name: string, defaultBlock?: string): string;
+  palette(name: string, opts?: { preset?: string }): any;
+  file(name: string, opts?: { accept?: string[]; maxBytes?: number }): any;
+  username(name: string, defaultUsername?: string): string;
+  vec3(name: string, defaultValue?: [number, number, number]): [number, number, number];
+  build(name: string): Build;
+  schematic(name: string): Build;
+  grid(name: string): RustGrid | null;
+  field(name: string): RustField | null;
+  image(name: string): any;
+  any(name: string, defaultValue?: unknown): any;
+};
+
+/** Fast Rust-backed Minecraft build canvas (auto-batched set() + bulk Rust shapes & fillExpr). */
+declare class Build {
+  readonly id: string;
+  static create(name?: string): Build;
+  /** Place a single block (short names like "stone" or "oak_planks" work; auto-batched into Rust!). */
+  set(x: number, y: number, z: number, block: string): this;
+  get(x: number, y: number, z: number): string;
+  /** Fill a solid box between two corners (inclusive). */
+  box(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, block: string): this;
+  /** Draw all 6 outer faces of a hollow box. */
+  hollowBox(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, block: string): this;
+  /** Draw the 4 vertical perimeter walls (open top & bottom). */
+  walls(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, block: string): this;
+  /** Fill a sphere centered at (cx, cy, cz). */
+  sphere(cx: number, cy: number, cz: number, radius: number, block: string): this;
+  /** Draw a 3D line between two points. */
+  line(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, block: string): this;
+  /** Paste another Build at offset (dx, dy, dz). */
+  paste(other: Build, dx?: number, dy?: number, dz?: number, opts?: { skipAir?: boolean }): this;
+  /** Run a Rust VoxelKernel expression over [minX,minY,minZ,maxX,maxY,maxZ], returning palette indices. */
+  fillExpr(bounds: [number, number, number, number, number, number], expr: string, palette: string[]): number;
+  replace(mapping: Record<string, string>): number;
+  counts(includeAir?: boolean): Array<{ block: string; count: number }>;
+  blockCount(): number;
+  rotateY(degrees?: number): this;
+  flipX(): this;
+  flipZ(): this;
+  translate(dx: number, dy: number, dz: number): this;
+  preview(label?: string): any;
+}
+
+declare class Material {
+  readonly id: string;
+  static solid(block: string): Material;
+  static weighted(blocks: string[], weights: number[], seed?: number): Material;
+  static oklabGradient(colorA: string, colorB: string, opts?: { family?: 'concrete' | 'wool' | 'terracotta' | 'all'; axis?: 'x' | 'y' | 'z'; min?: number; max?: number; dither?: boolean }): Material;
+  static islandTerrain(): Material;
+  static byTag(cases: Record<number, Material | string>, blendSeam?: boolean): Material;
+}
+
+declare class Palette {
+  readonly id: string;
+  static all(): Palette;
+  static concrete(): Palette;
+  static wool(): Palette;
+  static terracotta(): Palette;
+  static wood(): Palette;
+  static grayscale(): Palette;
+  static fromBlocks(blocks: string[]): Palette;
+  closest(r: number, g: number, b: number): string;
+  imageToSchematic(rgba: Uint8Array | number[], width: number, height: number, opts?: { orientation?: 'wall_xy' | 'wall_zy' | 'floor_xz'; dither?: 'floyd_steinberg' | 'bayer4' | 'none'; alphaThreshold?: number }): Build;
+}
+
+declare class Sim {
+  readonly id: string;
+  static from(build: Build, settle?: 'in-world' | 'placement' | 'quiet'): Sim;
+  use(x: number, y: number, z: number): this;
+  place(x: number, y: number, z: number, state: string): string;
+  step(ticks?: number): { tick: number; changes: number; quiescent: boolean };
+  settle(budget?: number): { tick: number; changes: number; quiescent: boolean };
+  get(x: number, y: number, z: number): string;
+  bake(name?: string): Build;
+}
+
+declare const world: { create(name?: string): Build };
+declare function preview(build: Build, label?: string): any;
+declare function ask(prompt: string, options?: string[]): Promise<string>;
 `;
 
 /**
@@ -542,7 +683,12 @@ export function setupAmbientMonaco(monaco: {
     // etc. The sandbox exposes Logger/Progress rather than `console`.
     lib: ['es2020'],
   });
-  ts.setDiagnosticsOptions({ noSemanticValidation: false, noSyntaxValidation: false });
+  // Allow top-level `return ...` (TS1108) and top-level `await` (TS1378/TS1308) in Simple Script Nodes.
+  ts.setDiagnosticsOptions({
+    noSemanticValidation: false,
+    noSyntaxValidation: false,
+    diagnosticCodesToIgnore: [1108, 1308, 1378],
+  });
   ts.addExtraLib(AMBIENT_DTS, 'file:///flow-ambient.d.ts');
   ts.addExtraLib(NUCLEATION_AMBIENT_DTS, 'file:///flow-nucleation.d.ts');
 }
