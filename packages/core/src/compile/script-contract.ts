@@ -311,8 +311,14 @@ function inferExprType(node: any, varTypes: Map<string, FlowType>): FlowType {
     if (objName === 'Sim' && prop === 'from') {
       return { kind: 'simulation' };
     }
-    if (prop === 'blockCount') {
+    if (prop === 'blockCount' || prop === 'fillExpr' || prop === 'replace') {
       return { kind: 'number' };
+    }
+    if (prop === 'counts') {
+      return { kind: 'list', of: { kind: 'unknown' } };
+    }
+    if (prop === 'get' || prop === 'slice' || prop === 'map' || prop === 'filter' || prop === 'preview') {
+      return { kind: 'unknown' };
     }
     if (objName === 'input' && prop) {
       const parsed = flowTypeFromInputCall(prop, node.arguments ?? []);

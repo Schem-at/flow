@@ -15,6 +15,7 @@ describe('ROM build block', () => {
 describe('EXAMPLE_FLOWS', () => {
   it('lists the built-in flows', () => {
     expect(EXAMPLE_FLOWS.map((f) => f.id)).toEqual([
+      'island-cabin-builder',
       'sdf-playground',
       'build-animation',
       'building-footprints',

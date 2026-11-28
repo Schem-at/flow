@@ -1,3 +1,4 @@
+import showcaseNew from '../../../tools/island-cabin-builder.json';
 import showcase0 from '../../../tools/sdf-playground.json';
 import showcase1 from '../../../tools/build-animation.json';
 import showcase2 from '../../../tools/building-footprints.json';
@@ -770,4 +771,4 @@ export const EXAMPLE_ROM_GENERATOR_FLOW: FlowData = {
   ],
 };
 
-export const EXAMPLE_FLOWS: FlowData[] = [...[showcase0, showcase1, showcase2, showcase3].map(graph => ({ ...graph, createdAt: 0 } as unknown as FlowData)), JULIA_STITCH_FLOW, WORLDGEN_FLOW, MANDELBROT_FLOW, EXAMPLE_ROM_GENERATOR_FLOW];
+export const EXAMPLE_FLOWS: FlowData[] = [...[showcaseNew, showcase0, showcase1, showcase2, showcase3].map(graph => ({ ...graph, createdAt: 0 } as unknown as FlowData)), JULIA_STITCH_FLOW, WORLDGEN_FLOW, MANDELBROT_FLOW, EXAMPLE_ROM_GENERATOR_FLOW];
