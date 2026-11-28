@@ -16,7 +16,7 @@ import type {
 } from './types/index.js';
 import { defaultInputsForContract } from './types/index.js';
 import { assetNodeValue, isAssetNodeData } from './utils/assets.js';
-import { SynthaseService, type ContextProviders } from './services/SynthaseService.js';
+import { SynthaseService, type ContextProviders, type SynthaseOptions } from './services/SynthaseService.js';
 
 export interface EngineOptions {
   contextProviders?: ContextProviders;
@@ -455,10 +455,12 @@ export class PolymeraseEngine {
    */
   async executeScript(
     code: string,
-    inputs: Record<string, unknown> = {}
+    inputs: Record<string, unknown> = {},
+    options: SynthaseOptions = {}
   ): Promise<ExecutionResult> {
     return this.service.executeScript(code, inputs, {
       timeout: this.options.timeout,
+      ...options,
     });
   }
 

@@ -3,6 +3,7 @@ import {
     compileFlow,
     createDefaultRegistry,
     encodePng,
+    hashFlow,
     SynthaseService,
     toolOutputPorts,
     validateToolInputs,
@@ -15,6 +16,30 @@ import {
 } from "./toolJobs.js";
 
 export const MAX_TOOL_OUTPUT_BYTES = 20 * 1024 * 1024;
+
+// Worker-scoped immutable caches: safe to share across pooled jobs because
+// folded source depends only on the tool graph, and per-node runtime memoization
+// is disabled (`useNodeCache: false`) so zero user data ever crosses jobs.
+const sharedRegistry = createDefaultRegistry();
+const MAX_FOLDED_TOOLS = 32;
+const foldedToolCache = new Map<string, string>();
+
+function getCompiledToolSource(graph: any): string {
+    const key = hashFlow(graph);
+    const hit = foldedToolCache.get(key);
+    if (hit) {
+        foldedToolCache.delete(key);
+        foldedToolCache.set(key, hit);
+        return hit;
+    }
+    const source = compileFlow(graph).source;
+    foldedToolCache.set(key, source);
+    if (foldedToolCache.size > MAX_FOLDED_TOOLS) {
+        const oldest = foldedToolCache.keys().next().value;
+        if (oldest !== undefined) foldedToolCache.delete(oldest);
+    }
+    return source;
+}
 
 export interface ExecuteToolOptions {
     /** Legacy: serialize the whole result generically into `legacy`. */
@@ -47,7 +72,7 @@ export async function executeTool(
     };
 
     report(0.01, "Starting runtime");
-    const context = await createDefaultRegistry().createContext({
+    const context = await sharedRegistry.createContext({
         kind: "node",
         skinProfiles: opts.skinProfiles,
         progressCallback: (message, percent) => {
@@ -96,7 +121,7 @@ export async function executeTool(
     report(0.04, "Compiling graph");
     let source: string;
     try {
-        source = compileFlow(graph).source;
+        source = getCompiledToolSource(graph);
     } catch (error) {
         throw new ToolRunError(
             "execution_failed",
@@ -114,11 +139,14 @@ export async function executeTool(
 
     report(EXECUTE_FROM, "Running");
     const service = new SynthaseService(context);
-    const result = await service.executeScript(source, values, { timeout });
+    const result = await service.executeScript(source, values, {
+        timeout,
+        useNodeCache: false,
+    });
     if (!result.success) {
         const message = result.error?.message ?? "Tool execution failed.";
         throw new ToolRunError(
-            /execution timeout/i.test(message) ? "timeout" : "execution_failed",
+            /time\s*(?:out|limit)|timed?\s*out/i.test(message) ? "timeout" : "execution_failed",
             message,
         );
     }

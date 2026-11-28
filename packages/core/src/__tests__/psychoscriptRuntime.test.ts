@@ -3,7 +3,14 @@ import {
   extractScriptContract,
   isSimpleScriptSource,
   compileFlow,
+  hashFlow,
+  hashFlowStructure,
+  clearNodeMemoCache,
   SynthaseService,
+  WorkerClient,
+  MessageHandler,
+  MESSAGE_TYPES,
+  workerDataStore,
 } from '../index.js';
 
 describe('Simple Script Nodes + PsychoscriptRuntime', () => {
@@ -264,5 +271,250 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
     expect(out.decoded).toBe('hi!');
     expect(out.mc).toContain('# demo');
     expect(out.mc).toContain('setblock ~0 ~1 ~0 minecraft:stone');
+  });
+
+  it('keeps hashFlowStructure stable across input slider drags while invalidating on code/edge edits', () => {
+    const base = {
+      nodes: [
+        { id: 'r', type: 'number_input', data: { label: 'radius', value: 12 } },
+        { id: 'c', type: 'code', data: { label: 'Make', code: 'const radius = input.slider("radius", 12); return radius * 2;' } },
+        { id: 'o', type: 'output', data: { label: 'out' } },
+      ],
+      edges: [
+        { source: 'r', sourceHandle: 'output', target: 'c', targetHandle: 'radius' },
+        { source: 'c', sourceHandle: 'output', target: 'o', targetHandle: 'input' },
+      ],
+    };
+    const dragged = {
+      ...base,
+      nodes: base.nodes.map((n) => (n.id === 'r' ? { ...n, data: { ...n.data, value: 24 } } : n)),
+    };
+    const edited = {
+      ...base,
+      nodes: base.nodes.map((n) =>
+        n.id === 'c'
+          ? { ...n, data: { ...n.data, code: 'const radius = input.slider("radius", 12); return radius * 3;' } }
+          : n
+      ),
+    };
+
+    expect(hashFlow(base)).not.toBe(hashFlow(dragged));
+    expect(hashFlowStructure(base)).toBe(hashFlowStructure(dragged));
+    expect(hashFlowStructure(base)).not.toBe(hashFlowStructure(edited));
+  });
+
+  it('memoizes unchanged upstream nodes across runs with mutation-safe Schematic cloning', async () => {
+    clearNodeMemoCache();
+    let upstreamRuns = 0;
+    const service = new SynthaseService({
+      Logger: {
+        info: (msg: string) => {
+          if (msg.includes('UPSTREAM_EXECUTED')) upstreamRuns++;
+        },
+        log: (msg: string) => {
+          if (msg.includes('UPSTREAM_EXECUTED')) upstreamRuns++;
+        },
+      },
+    });
+
+    const flow = {
+      nodes: [
+        { id: 'size', type: 'number_input', data: { label: 'size', value: 4 } },
+        { id: 'accent', type: 'text_input', data: { label: 'accent', value: 'gold_block' } },
+        {
+          id: 'n1',
+          type: 'code',
+          data: {
+            label: 'Island',
+            code: `
+              const size = input.slider("size", { min: 2, max: 12, default: 4 });
+              console.log("UPSTREAM_EXECUTED");
+              const b = Build.create("island");
+              b.box(0, 0, 0, size, 0, size, "stone");
+              return b;
+            `,
+          },
+        },
+        {
+          id: 'n2',
+          type: 'code',
+          data: {
+            label: 'Cabin',
+            code: `
+              const island = input.build("island");
+              const accent = input.text("accent", "gold_block");
+              // Mutate upstream island IN PLACE (must not corrupt n1's cached Schematic!)
+              const cabin = Build.create("cabin");
+              cabin.box(0, 0, 0, 1, 2, 1, accent);
+              island.paste(cabin, 1, 1, 1);
+              return { merged: island, blocks: island.blockCount(), top: island.get(1, 2, 1) };
+            `,
+          },
+        },
+        { id: 'out1', type: 'schematic_output', data: { label: 'schematic' } },
+        { id: 'out2', type: 'output', data: { label: 'blocks' } },
+        { id: 'out3', type: 'output', data: { label: 'top' } },
+      ],
+      edges: [
+        { source: 'size', sourceHandle: 'output', target: 'n1', targetHandle: 'size' },
+        { source: 'n1', sourceHandle: 'output', target: 'n2', targetHandle: 'island' },
+        { source: 'accent', sourceHandle: 'output', target: 'n2', targetHandle: 'accent' },
+        { source: 'n2', sourceHandle: 'merged', target: 'out1', targetHandle: 'input' },
+        { source: 'n2', sourceHandle: 'blocks', target: 'out2', targetHandle: 'input' },
+        { source: 'n2', sourceHandle: 'top', target: 'out3', targetHandle: 'input' },
+      ],
+    };
+
+    const compiled = compileFlow(flow, { trace: true });
+
+    // Run 1: both n1 and n2 execute.
+    const r1 = await service.executeScript(compiled.source, { size: 4, accent: 'gold_block' });
+    expect(r1.success).toBe(true);
+    expect(upstreamRuns).toBe(1);
+    const out1 = (r1.result as any).__outputs;
+    expect(out1.blocks).toBe(5 * 5 + 2 * 3 * 2); // 25 + 12 = 37
+    expect(out1.top).toBe('minecraft:gold_block');
+
+    // Run 2: change ONLY downstream `accent` -> n1 MUST hit cache (upstreamRuns stays 1)
+    // AND n1's cached Schematic MUST NOT contain gold_block from Run 1!
+    const r2 = await service.executeScript(compiled.source, { size: 4, accent: 'diamond_block' });
+    expect(r2.success).toBe(true);
+    expect(upstreamRuns).toBe(1);
+    const out2 = (r2.result as any).__outputs;
+    expect(out2.blocks).toBe(37);
+    expect(out2.top).toBe('minecraft:diamond_block');
+
+    // Run 3: change upstream `size` -> n1 invalidates & reruns (upstreamRuns becomes 2).
+    const r3 = await service.executeScript(compiled.source, { size: 5, accent: 'diamond_block' });
+    expect(r3.success).toBe(true);
+    expect(upstreamRuns).toBe(2);
+    expect((r3.result as any).__outputs.blocks).toBe(6 * 6 + 12);
+  });
+
+  it('executes independent DAG wave nodes in parallel via Promise.all', async () => {
+    const events: string[] = [];
+    const flow = {
+      nodes: [
+        {
+          id: 'branchA',
+          type: 'code',
+          data: {
+            label: 'Branch A',
+            code: `
+              const tags = await Schemati.getTags();
+              return tags.length + 1;
+            `,
+          },
+        },
+        {
+          id: 'branchB',
+          type: 'code',
+          data: {
+            label: 'Branch B',
+            code: `
+              const tags = await Schemati.getTags();
+              return tags.length + 10;
+            `,
+          },
+        },
+        {
+          id: 'merge',
+          type: 'code',
+          data: {
+            label: 'Merge',
+            code: `
+              const a = input.number("a", 0);
+              const b = input.number("b", 0);
+              return a + b;
+            `,
+          },
+        },
+        { id: 'out', type: 'output', data: { label: 'sum' } },
+      ],
+      edges: [
+        { source: 'branchA', sourceHandle: 'output', target: 'merge', targetHandle: 'a' },
+        { source: 'branchB', sourceHandle: 'output', target: 'merge', targetHandle: 'b' },
+        { source: 'merge', sourceHandle: 'output', target: 'out', targetHandle: 'input' },
+      ],
+    };
+
+    const compiled = compileFlow(flow, { trace: true });
+    expect(compiled.source).toContain('Promise.all');
+
+    let inflight = 0;
+    let maxInflight = 0;
+    const service = new SynthaseService({
+      Schemati: {
+        getTags: async () => {
+          inflight++;
+          maxInflight = Math.max(maxInflight, inflight);
+          events.push(`start:${inflight}`);
+          await new Promise((r) => setTimeout(r, 35));
+          inflight--;
+          return ['x', 'y'];
+        },
+      },
+    });
+
+    const t0 = performance.now();
+    const res = await service.executeScript(compiled.source, {});
+    const elapsed = performance.now() - t0;
+    expect(res.success).toBe(true);
+    expect((res.result as any).__outputs.sum).toBe(15);
+    expect(maxInflight).toBe(2);
+    // Two 35ms async calls ran concurrently rather than serially (~35ms vs 70ms+).
+    expect(elapsed).toBeLessThan(150);
+  });
+
+  it('deduplicates shared schematic handles in WorkerClient.resolveSchematicHandles and uses Transferables in MessageHandler', async () => {
+    const client = new WorkerClient();
+    const calls: string[] = [];
+    const memo = new Map<string, Promise<unknown>>();
+    const tree = {
+      __trace: {
+        n1: { value: { _schematicHandle: 'h_shared' } },
+        viewer: { value: { _schematicHandle: 'h_shared' } },
+      },
+      __outputs: {
+        schematic: { _schematicHandle: 'h_shared' },
+      },
+    };
+    const resolved = await client.resolveSchematicHandles(
+      tree,
+      async (id) => {
+        calls.push(id);
+        return { format: 'schem', data: new Uint8Array([1, 2, 3]) };
+      },
+      0,
+      new WeakSet(),
+      memo
+    );
+    expect(calls).toEqual(['h_shared']);
+    expect((resolved.__outputs.schematic as any).format).toBe('schem');
+    expect(resolved.__trace.n1.value).toBe(resolved.__outputs.schematic);
+
+    // Verify MessageHandler passes ArrayBuffer transferables on GET_DATA_SUCCESS for schematics.
+    let lastTransfer: Transferable[] | undefined;
+    const handler = new MessageHandler({
+      postMessage: (_msg, transfer) => {
+        lastTransfer = transfer;
+      },
+      postProgress: () => {},
+    });
+    const fakeSchem = { to_schematic: () => new Uint8Array([9, 8, 7, 6]) };
+    const handle = workerDataStore.store(fakeSchem, 'schem', { pinned: true });
+    try {
+      await handler.handleMessage({
+        type: MESSAGE_TYPES.GET_DATA,
+        payload: { handleId: handle.id },
+        id: 1,
+      });
+      expect(lastTransfer).toBeDefined();
+      expect(lastTransfer!.length).toBe(1);
+      expect(lastTransfer![0]).toBeInstanceOf(ArrayBuffer);
+      expect((lastTransfer![0] as ArrayBuffer).byteLength).toBe(4);
+    } finally {
+      workerDataStore.clear();
+    }
   });
 });

@@ -26,17 +26,19 @@ declare const self: Worker;
 // ============================================================================
 
 export type ExecutionWorkerRequest =
-  | { kind: 'tool'; general?: boolean; skinProfiles?: Record<string,{skin:string;name:string;slim:boolean}>; graph: unknown; inputs: Record<string, unknown>; timeout: number }
-  | { kind: 'script'; code: string; inputs: Record<string, unknown>; timeout: number }
+  | { kind: 'ping'; jobId?: number }
+  | { kind: 'tool'; jobId?: number; general?: boolean; skinProfiles?: Record<string,{skin:string;name:string;slim:boolean}>; graph: unknown; inputs: Record<string, unknown>; timeout: number }
+  | { kind: 'script'; jobId?: number; code: string; inputs: Record<string, unknown>; timeout: number }
   | {
       kind: 'flow';
+      jobId?: number;
       flow: FlowData;
       timeout: number;
       /** Pre-compiled folded script (whole graph as one block) + overrides. */
       folded?: { source: string; hash: string; nodeOrder: string[] };
       inputs?: Record<string, unknown>;
     }
-  | { kind: 'validate'; code: string };
+  | { kind: 'validate'; jobId?: number; code: string };
 
 export type ExecutionWorkerEventName =
   | 'log'
@@ -47,13 +49,14 @@ export type ExecutionWorkerEventName =
 
 export interface ExecutionWorkerEvent {
   kind: 'event';
+  jobId?: number;
   event: ExecutionWorkerEventName;
   payload: Record<string, unknown>;
 }
 
 export type ExecutionWorkerResult =
-  | { kind: 'result'; ok: true; payload: unknown }
-  | { kind: 'result'; ok: false; error: { message: string; stack?: string; code?: string } };
+  | { kind: 'result'; jobId?: number; ok: true; payload: unknown }
+  | { kind: 'result'; jobId?: number; ok: false; error: { message: string; stack?: string; code?: string } };
 
 export type ExecutionWorkerResponse = ExecutionWorkerEvent | ExecutionWorkerResult;
 
@@ -92,8 +95,10 @@ export interface ScriptWorkerResult {
 // Helpers
 // ============================================================================
 
+let activeJobId: number | undefined;
+
 function post(message: ExecutionWorkerResponse): void {
-  self.postMessage(message);
+  self.postMessage(activeJobId !== undefined ? { ...message, jobId: activeJobId } : message);
 }
 
 function emit(event: ExecutionWorkerEventName, payload: Record<string, unknown>): void {
@@ -140,7 +145,10 @@ async function handleScript(
   const engine = new PolymeraseEngine({ contextProviders, timeout: req.timeout });
 
   try {
-    const result = await engine.executeScript(req.code, req.inputs);
+    const result = await engine.executeScript(req.code, req.inputs, {
+      timeout: req.timeout,
+      useNodeCache: false,
+    });
 
     // Convert schematic outputs to base64 (WASM objects cannot leave the worker)
     const schematicData: Record<string, string> = {};
@@ -224,7 +232,10 @@ async function handleFlow(
         timestamp: Date.now(),
       });
       const startTime = Date.now();
-      const scriptResult = await engine.executeScript(req.folded.source, req.inputs ?? {});
+      const scriptResult = await engine.executeScript(req.folded.source, req.inputs ?? {}, {
+        timeout: req.timeout,
+        useNodeCache: false,
+      });
       if (scriptResult.success) {
         const outputs: FlowOutputEntry[] = [];
         for (const [key, value] of Object.entries(scriptResult.result ?? {})) {
@@ -373,9 +384,14 @@ async function handleValidate(
 
 self.onmessage = async (event: MessageEvent<ExecutionWorkerRequest>) => {
   const req = event.data;
+  activeJobId = req.jobId;
   try {
     let payload: unknown;
     switch (req.kind) {
+      case 'ping':
+        await createContextProviders();
+        payload = { ready: true };
+        break;
       case 'tool': {
         const { executeTool } = await import('../services/toolExecution.js');
         payload = await executeTool(req.graph, req.inputs, req.timeout, {
@@ -402,5 +418,7 @@ self.onmessage = async (event: MessageEvent<ExecutionWorkerRequest>) => {
     const err = error as Error;
     const code = (error as { code?: unknown })?.code;
     post({ kind: 'result', ok: false, error: { message: err.message, stack: err.stack, ...(typeof code === 'string' ? { code } : {}) } });
+  } finally {
+    activeJobId = undefined;
   }
 };

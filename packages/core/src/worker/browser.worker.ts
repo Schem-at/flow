@@ -11,8 +11,12 @@ declare const self: DedicatedWorkerGlobalScope;
 
 // Initialize the message handler
 const messageHandler = new MessageHandler({
-  postMessage: (message: WorkerMessage) => {
-    self.postMessage(message);
+  postMessage: (message: WorkerMessage, transfer?: Transferable[]) => {
+    if (transfer && transfer.length > 0) {
+      self.postMessage(message, transfer);
+    } else {
+      self.postMessage(message);
+    }
   },
   postProgress: (message: string, percent?: number, data?: unknown) => {
     self.postMessage({

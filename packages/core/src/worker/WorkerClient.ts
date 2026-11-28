@@ -451,14 +451,21 @@ export class WorkerClient {
     value: T,
     resolver: (handleId: string) => Promise<unknown> = (id) => this.getData(id),
     depth = 0,
-    seen: WeakSet<object> = new WeakSet()
+    seen: WeakSet<object> = new WeakSet(),
+    memo: Map<string, Promise<unknown>> = new Map()
   ): Promise<T> {
     if (depth > 16 || value === null || typeof value !== 'object') return value;
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
 
     const ref = value as { _schematicHandle?: unknown };
     if (typeof ref._schematicHandle === 'string') {
-      const resolved = await resolver(ref._schematicHandle);
+      const handleId = ref._schematicHandle;
+      let pending = memo.get(handleId);
+      if (!pending) {
+        pending = Promise.resolve().then(() => resolver(handleId));
+        memo.set(handleId, pending);
+      }
+      const resolved = await pending;
       return resolved as T;
     }
 
@@ -467,17 +474,22 @@ export class WorkerClient {
 
     if (Array.isArray(value)) {
       const out = await Promise.all(
-        value.map((item) => this.resolveSchematicHandles(item, resolver, depth + 1, seen))
+        value.map((item) => this.resolveSchematicHandles(item, resolver, depth + 1, seen, memo))
       );
       return out as unknown as T;
     }
 
     const proto = Object.getPrototypeOf(value);
     if (proto === Object.prototype || proto === null) {
+      const entries = Object.entries(value as Record<string, unknown>);
+      const resolvedEntries = await Promise.all(
+        entries.map(async ([key, item]) => [
+          key,
+          await this.resolveSchematicHandles(item, resolver, depth + 1, seen, memo),
+        ] as const)
+      );
       const out: Record<string, unknown> = {};
-      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-        out[key] = await this.resolveSchematicHandles(item, resolver, depth + 1, seen);
-      }
+      for (const [key, item] of resolvedEntries) out[key] = item;
       return out as unknown as T;
     }
     return value;

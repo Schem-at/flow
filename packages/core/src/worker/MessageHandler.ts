@@ -6,6 +6,7 @@
 import { MESSAGE_TYPES, type MessageType, type WorkerMessage, type SchematicData, type DataHandle, type DataValue, type DataFormat } from '../types/index.js';
 import { nativeValueType, isNativeSchematic, nativeSchematicBytes } from '../utils/native-values.js';
 import { SynthaseService } from '../services/SynthaseService.js';
+import { clearNodeMemoCache } from '../services/PsychoscriptRuntime.js';
 import { createContextProviders } from './contextProviders.js';
 import { shapeWorkerError } from './errorReporting.js';
 import { workerDataStore, type StoreDataOptions, type SerializeOptions } from './WorkerDataStore.js';
@@ -14,8 +15,72 @@ import type { IODefinition, BlockContract } from '../types/index.js';
 import { defaultInputsForContract } from '../types/index.js';
 
 export interface MessageHandlerOptions {
-  postMessage: (message: WorkerMessage) => void;
+  postMessage: (message: WorkerMessage, transfer?: Transferable[]) => void;
   postProgress: (message: string, percent?: number, data?: unknown) => void;
+}
+
+/**
+ * Collect unique full-buffer, non-shared ArrayBuffers from an outbound payload
+ * so `postMessage(msg, transfer)` moves binary payloads zero-copy instead of
+ * duplicating them across the structured-clone boundary.
+ *
+ * Sub-views (e.g. a slice into WASM linear memory) and any buffers listed in
+ * `exclude` (e.g. buffers still retained by `WorkerDataStore`) are skipped.
+ */
+function collectTransferables(
+  value: unknown,
+  exclude?: Set<ArrayBuffer>,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+  out: Set<ArrayBuffer> = new Set(),
+): Transferable[] {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') {
+    return Array.from(out);
+  }
+  if (value instanceof ArrayBuffer) {
+    if (value.byteLength > 0 && !exclude?.has(value)) out.add(value);
+    return Array.from(out);
+  }
+  if (ArrayBuffer.isView(value)) {
+    const buf = value.buffer;
+    if (
+      buf instanceof ArrayBuffer &&
+      buf.byteLength > 0 &&
+      value.byteOffset === 0 &&
+      value.byteLength === buf.byteLength &&
+      !exclude?.has(buf)
+    ) {
+      out.add(buf);
+    }
+    return Array.from(out);
+  }
+  if (seen.has(value as object)) return Array.from(out);
+  seen.add(value as object);
+  if (Array.isArray(value)) {
+    for (const item of value) collectTransferables(item, exclude, depth + 1, seen, out);
+    return Array.from(out);
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      collectTransferables(item, exclude, depth + 1, seen, out);
+    }
+  }
+  return Array.from(out);
+}
+
+/** Collect any ArrayBuffers retained directly inside a stored WorkerDataStore value. */
+function retainedBuffersFor(stored: unknown): Set<ArrayBuffer> | undefined {
+  if (!stored || typeof stored !== 'object') return undefined;
+  const set = new Set<ArrayBuffer>();
+  if (stored instanceof ArrayBuffer) set.add(stored);
+  else if (ArrayBuffer.isView(stored) && stored.buffer instanceof ArrayBuffer) set.add(stored.buffer);
+  else {
+    const obj = stored as { data?: unknown; buffer?: unknown };
+    if (obj.buffer instanceof ArrayBuffer) set.add(obj.buffer);
+    if (ArrayBuffer.isView(obj.data) && obj.data.buffer instanceof ArrayBuffer) set.add(obj.data.buffer);
+  }
+  return set.size > 0 ? set : undefined;
 }
 
 /**
@@ -25,7 +90,7 @@ export class MessageHandler {
   private synthaseService: SynthaseService | null = null;
   private isInitialized = false;
   private currentExecution: { cancelled: boolean } | null = null;
-  private postMessage: (message: WorkerMessage) => void;
+  private postMessage: (message: WorkerMessage, transfer?: Transferable[]) => void;
   private postProgress: (message: string, percent?: number, data?: unknown) => void;
 
   constructor(options: MessageHandlerOptions) {
@@ -50,12 +115,12 @@ export class MessageHandler {
 
         case MESSAGE_TYPES.EXECUTE_SCRIPT:
           result = await this.handleExecuteScript(payload as ExecuteScriptPayload);
-          this.sendMessage(MESSAGE_TYPES.EXECUTION_SUCCESS, result, id);
+          this.sendMessage(MESSAGE_TYPES.EXECUTION_SUCCESS, result, id, collectTransferables(result));
           break;
 
         case MESSAGE_TYPES.EXECUTE_FLOW:
           result = await this.handleExecuteSubflow(payload as ExecuteSubflowPayload);
-          this.sendMessage(MESSAGE_TYPES.EXECUTION_SUCCESS, result, id);
+          this.sendMessage(MESSAGE_TYPES.EXECUTION_SUCCESS, result, id, collectTransferables(result));
           break;
 
         case MESSAGE_TYPES.VALIDATE_SCRIPT:
@@ -79,15 +144,21 @@ export class MessageHandler {
           this.sendMessage(MESSAGE_TYPES.STORE_DATA_SUCCESS, result, id);
           break;
 
-        case MESSAGE_TYPES.GET_DATA:
-          result = this.handleGetData(payload as GetDataPayload);
-          this.sendMessage(MESSAGE_TYPES.GET_DATA_SUCCESS, result, id);
+        case MESSAGE_TYPES.GET_DATA: {
+          const getPayload = payload as GetDataPayload;
+          const retained = retainedBuffersFor(workerDataStore.get(getPayload.handleId));
+          result = this.handleGetData(getPayload);
+          this.sendMessage(MESSAGE_TYPES.GET_DATA_SUCCESS, result, id, collectTransferables(result, retained));
           break;
+        }
 
-        case MESSAGE_TYPES.GET_PREVIEW:
-          result = this.handleGetPreview(payload as GetDataPayload);
-          this.sendMessage(MESSAGE_TYPES.GET_PREVIEW_SUCCESS, result, id);
+        case MESSAGE_TYPES.GET_PREVIEW: {
+          const previewPayload = payload as GetDataPayload;
+          const retained = retainedBuffersFor(workerDataStore.get(previewPayload.handleId));
+          result = this.handleGetPreview(previewPayload);
+          this.sendMessage(MESSAGE_TYPES.GET_PREVIEW_SUCCESS, result, id, collectTransferables(result, retained));
           break;
+        }
 
         case MESSAGE_TYPES.RELEASE_DATA:
           result = this.handleReleaseData(payload as ReleaseDataPayload);
@@ -117,6 +188,8 @@ export class MessageHandler {
     if (this.isInitialized) {
       return { status: 'already_initialized' };
     }
+
+    clearNodeMemoCache();
 
     try {
       const contextProviders = await createContextProviders({
@@ -821,8 +894,17 @@ export class MessageHandler {
   /**
    * Send a message to the main thread
    */
-  private sendMessage(type: MessageType, payload: unknown, id?: number): void {
-    this.postMessage({ type, payload, id });
+  private sendMessage(
+    type: MessageType,
+    payload: unknown,
+    id?: number,
+    transfer?: Transferable[],
+  ): void {
+    if (transfer && transfer.length > 0) {
+      this.postMessage({ type, payload, id }, transfer);
+    } else {
+      this.postMessage({ type, payload, id });
+    }
   }
 
   /**

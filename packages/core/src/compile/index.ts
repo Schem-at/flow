@@ -20,6 +20,7 @@ export {
 export {
   compileFlow,
   hashFlow,
+  hashFlowStructure,
   FlowCompileError,
   type CompiledFlow,
   type CompileFlowOptions,

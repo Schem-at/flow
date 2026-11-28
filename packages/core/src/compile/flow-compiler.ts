@@ -170,8 +170,17 @@ function constantNodeFlowType(node: FlowNodeLike): FlowType {
   return { kind: 'string' };
 }
 
-/** Stable FNV-1a hash over the execution-relevant parts of the flow. */
-export function hashFlow(flow: FlowLike): string {
+/** Fast FNV-1a content hash for strings. */
+function hashString(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36) + '_' + text.length.toString(36);
+}
+
+function hashFlowInternal(flow: FlowLike, ignoreInputValues: boolean): string {
   flow = expandFormNodes(flow);
   const relevant = {
     nodes: [...flow.nodes]
@@ -179,7 +188,10 @@ export function hashFlow(flow: FlowLike): string {
         id: n.id,
         type: n.type,
         code: n.data.code ?? null,
-        value: n.data.value ?? null,
+        value:
+          ignoreInputValues && INPUT_TYPES.has(n.type) && !n.data.isConstant
+            ? null
+            : (n.data.value ?? null),
         label: n.data.label ?? null,
         inputName: n.data.inputName,
         fieldType: n.data.fieldType,
@@ -218,13 +230,22 @@ export function hashFlow(flow: FlowLike): string {
       .map((e) => `${e.source}:${e.sourceHandle ?? ''}>${e.target}:${e.targetHandle ?? ''}`)
       .sort(),
   };
-  const text = JSON.stringify(relevant);
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(36) + '_' + text.length.toString(36);
+  return hashString(JSON.stringify(relevant));
+}
+
+/** Stable FNV-1a hash over the execution-relevant parts of the flow. */
+export function hashFlow(flow: FlowLike): string {
+  return hashFlowInternal(flow, false);
+}
+
+/**
+ * Structure-only FNV-1a hash of the flow that ignores non-constant input node
+ * `.value` fields. Identical across slider drags / text edits on input widgets,
+ * allowing the folded source and compiled Psychoscript bytecode to be reused
+ * while fresh input values are passed at runtime via `generate(inputs)`.
+ */
+export function hashFlowStructure(flow: FlowLike): string {
+  return hashFlowInternal(flow, true);
 }
 
 function sanitizeId(id: string, used: Set<string>): string {
@@ -279,11 +300,15 @@ interface CompileOptions {
    * a whole). This keeps the closure shape (`return generate`) intact.
    */
   trace?: boolean;
+  /** Wrap deterministic code nodes with `__node_memo` for incremental caching (defaults to `trace`). */
+  memo?: boolean;
 }
 
 export interface CompileFlowOptions {
   /** Emit a per-node trace and return `{ __outputs, __trace }`. Default: false. */
   trace?: boolean;
+  /** Wrap deterministic code nodes with `__node_memo` for incremental caching. Default: `trace`. */
+  memo?: boolean;
 }
 
 /** One node's trace record, surfaced on `result.__trace[nodeId]`. */
@@ -306,7 +331,7 @@ export interface TracedResult {
 
 export function compileFlow(flow: FlowLike, options?: CompileFlowOptions): CompiledFlow {
   flow = expandFormNodes(flow);
-  return compileGraph(flow, { trace: options?.trace });
+  return compileGraph(flow, { trace: options?.trace, memo: options?.memo });
 }
 
 /**
@@ -460,15 +485,23 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       downstream.set(realSource, [...(downstream.get(realSource) ?? []), edge.target]);
     }
   }
-  const queue = orderNodes.filter((n) => (indegree.get(n.id) ?? 0) === 0).map((n) => n.id);
+  // Wave-grouped Kahn topological sort: nodes in the same wave have zero
+  // dependencies on one another, enabling `Promise.all` concurrency when a
+  // wave contains multiple async nodes.
+  let frontier = orderNodes.filter((n) => (indegree.get(n.id) ?? 0) === 0).map((n) => n.id);
+  const waves: string[][] = [];
   const order: string[] = [];
-  while (queue.length) {
-    const id = queue.shift()!;
-    order.push(id);
-    for (const next of downstream.get(id) ?? []) {
-      indegree.set(next, (indegree.get(next) ?? 1) - 1);
-      if (indegree.get(next) === 0) queue.push(next);
+  while (frontier.length) {
+    waves.push(frontier);
+    const nextFrontier: string[] = [];
+    for (const id of frontier) {
+      order.push(id);
+      for (const next of downstream.get(id) ?? []) {
+        indegree.set(next, (indegree.get(next) ?? 1) - 1);
+        if (indegree.get(next) === 0) nextFrontier.push(next);
+      }
     }
+    frontier = nextFrontier;
   }
   if (order.length !== orderNodes.length) {
     throw new FlowCompileError('Flow contains a cycle between nodes');
@@ -841,9 +874,23 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   for (const node of assetNodes) traceLiteral(node.id, assetVar.get(node.id)!);
   lines.push('');
 
+  const memoEnabled =
+    !options.boundaryInputs && !options.boundaryOutputs && (options.memo ?? trace);
+  const NONDETERMINISTIC_RE = /\b(Math\.random|Date\.now|Schemati\.)\b/;
+
+  interface WaveBinding {
+    id: string;
+    varName: string;
+    expr: string;
+    awaited: boolean;
+    comment: string;
+    progressLine?: string;
+  }
+
   const codeOrderCount = order.filter((id) => nodes.get(id)!.type === 'code').length;
   let codeIndex = 0;
-  order.forEach((id) => {
+
+  const buildNodeBinding = (id: string): WaveBinding => {
     const node = nodes.get(id)!;
 
     // ── bundle: pack connected inputs into one object literal ──────────────
@@ -854,17 +901,19 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
           (e) => e.target === id && (e.targetHandle ?? '') === field.name
         );
         const boundary = boundaryExprFor(id, field.name);
-        // Unconnected fields are omitted (caller reads them as undefined).
         if (edge) {
           entries.push(`${literal(field.name)}: ${sourceExpression(edge.source, edge.sourceHandle)}`);
         } else if (boundary) {
           entries.push(`${literal(field.name)}: ${boundary}`);
         }
       }
-      lines.push(`  // bundle: ${node.data.label || id}`);
-      traceBind(id, bundleVar.get(id)!, `{ ${entries.join(', ')} }`, false);
-      lines.push('');
-      return;
+      return {
+        id,
+        varName: bundleVar.get(id)!,
+        expr: `{ ${entries.join(', ')} }`,
+        awaited: false,
+        comment: `  // bundle: ${node.data.label || id}`,
+      };
     }
 
     // ── unbundle: bind the incoming object so fields can be plucked off it ──
@@ -874,17 +923,19 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       const expr = edge
         ? sourceExpression(edge.source, edge.sourceHandle)
         : boundary ?? '{}';
-      lines.push(`  // unbundle: ${node.data.label || id}`);
-      traceBind(id, unbundleVar.get(id)!, expr, false);
-      lines.push('');
-      return;
+      return {
+        id,
+        varName: unbundleVar.get(id)!,
+        expr,
+        awaited: false,
+        comment: `  // unbundle: ${node.data.label || id}`,
+      };
     }
 
     // ── group: inline the nested subgraph as an awaited async closure ──────
     if (node.type === 'group' && isGroupNodeData(node.data)) {
       const gdata = node.data as GroupNodeData;
       const closure = compileSubgraphClosure(gdata);
-      // Build the boundary-input argument object from outer edges/bindings.
       const argEntries: string[] = [];
       for (const port of gdata.groupInputs) {
         const edge = flow.edges.find(
@@ -897,17 +948,16 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
           if (boundary) argEntries.push(`${literal(port.name)}: ${boundary}`);
         }
       }
-      lines.push(`  // group: ${node.data.label || id}`);
-      traceBind(id, groupVar.get(id)!, `(${closure})({ ${argEntries.join(', ')} })`, true);
-      lines.push('');
-      return;
+      return {
+        id,
+        varName: groupVar.get(id)!,
+        expr: `(${closure})({ ${argEntries.join(', ')} })`,
+        awaited: true,
+        comment: `  // group: ${node.data.label || id}`,
+      };
     }
 
     // ── switch: select one of N case inputs by a `selector` index ───────────
-    // EAGER-EVAL SEMANTICS: every upstream branch is already computed (this is a
-    // pure dataflow graph — all producers run regardless of selection). The
-    // switch is a pure SELECTOR over those already-bound expressions, emitted as
-    // a chained ternary `(sel === 0 ? <case0> : sel === 1 ? <case1> : <default>)`.
     if (node.type === 'switch') {
       const exprFor = (handle: string): string | null => {
         const edge = flow.edges.find(
@@ -921,27 +971,20 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       const defaultExpr = exprFor('default') ?? 'undefined';
       const count = switchCaseCount(node);
       let ternary = defaultExpr;
-      // Build from the last case backwards so case0 is the outermost test.
       for (let i = count - 1; i >= 0; i--) {
         const caseExpr = exprFor(`case${i}`) ?? 'undefined';
         ternary = `(__sel === ${i} ? ${caseExpr} : ${ternary})`;
       }
-      lines.push(`  // switch: ${node.data.label || id}`);
-      traceBind(
+      return {
         id,
-        switchVar.get(id)!,
-        `(function () {\n    const __sel = ${selExpr};\n    return ${ternary};\n  })()`,
-        false
-      );
-      lines.push('');
-      return;
+        varName: switchVar.get(id)!,
+        expr: `(function () {\n    const __sel = ${selExpr};\n    return ${ternary};\n  })()`,
+        awaited: false,
+        comment: `  // switch: ${node.data.label || id}`,
+      };
     }
 
     // ── map: iterate the BODY subgraph over a `list` input ──────────────────
-    // Compiles the body via the SAME compileGraph/boundary machinery as a group
-    // (see compileMapBodyClosure), then runs it per element:
-    //   const __map = await Promise.all((<list> ?? []).map(async (item, index) =>
-    //     (await body({ item, index }))[resultPort]));
     if (node.type === 'map' && isMapNodeData(node.data)) {
       const mdata = node.data as MapNodeData;
       const closure = compileMapBodyClosure(mdata);
@@ -951,52 +994,42 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       const listExpr = listEdge
         ? sourceExpression(listEdge.source, listEdge.sourceHandle)
         : boundaryExprFor(id, 'list') ?? '[]';
-      // Which boundary params the body actually declares (item / index / …).
       const hasItem = mdata.bodyInputs.some((p) => p.name === 'item');
       const hasIndex = mdata.bodyInputs.some((p) => p.name === 'index');
       const argParts: string[] = [];
       if (hasItem) argParts.push('item: __item');
       if (hasIndex) argParts.push('index: __index');
       const resultPort = mdata.resultPort ?? 'result';
-      lines.push(`  // map: ${node.data.label || id}`);
       const mapExpr =
         `Promise.all(((${listExpr}) ?? []).map(async (__item, __index) => {\n` +
         `    const __res = await (${closure})({ ${argParts.join(', ')} });\n` +
         `    return __res?.[${literal(resultPort)}];\n` +
         `  }))`;
-      traceBind(id, mapVar.get(id)!, mapExpr, true);
-      lines.push('');
-      return;
+      return {
+        id,
+        varName: mapVar.get(id)!,
+        expr: mapExpr,
+        awaited: true,
+        comment: `  // map: ${node.data.label || id}`,
+      };
     }
 
     // ── code node ──────────────────────────────────────────────────────────
     const contract = node.data.contract!;
     const incoming = flow.edges.filter((e) => e.target === id);
 
-    // The value expression feeding each input, keyed by input name. The order
-    // of `contract.inputs` is the declared input order — which is exactly the
-    // positional-parameter order for a positional `generate(a, b, c)` block.
     const valueExprFor = (inputName: string, inputType: FlowType): string => {
       const edge = incoming.find((e) => (e.targetHandle ?? 'default') === inputName);
       const boundary = boundaryExprFor(id, inputName);
       if (edge) return sourceExpression(edge.source, edge.sourceHandle);
-      // Fed across the group boundary — read off the closure params.
       if (boundary) return boundary;
       return literal(defaultValueForType(inputType));
     };
     const inputEntries = Object.entries(contract.inputs) as [string, FlowType][];
 
-    // Both execution paths must AGREE on how `generate` is invoked. The per-node
-    // runner (`compileBlock`/`buildBody`) spreads positional params in declared
-    // order and passes the object form a single arg. Mirror that here so a block
-    // authored with positional params (`function generate(a, b, c)`) is folded
-    // correctly for headless / module / distributed-worker execution instead of
-    // receiving the whole inputs object as its first parameter.
     const positional = node.data.code ? positionalInputNames(node.data.code) : null;
     let callArgs: string;
     if (positional) {
-      // Spread by declared parameter order; unknown params (not in the contract)
-      // fall through as `undefined`, matching the per-node runner's lookup.
       const byName = new Map(inputEntries.map(([n, t]) => [n, valueExprFor(n, t)]));
       callArgs = positional
         .map((name) => byName.get(name) ?? 'undefined')
@@ -1007,14 +1040,62 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
         .join(', ')} }`;
     }
 
-    lines.push(`  // node: ${node.data.label || id}`);
-    lines.push(
-      `  Progress.report(${Math.round((codeIndex / Math.max(codeOrderCount, 1)) * 100)}, ${literal(node.data.label || id)});`
-    );
-    traceBind(id, resultVar.get(id)!, `${blockVar.get(id)}(${callArgs})`, true);
-    lines.push('');
+    const rawCall = `${blockVar.get(id)}(${callArgs})`;
+    const canMemo = memoEnabled && !!node.data.code && !NONDETERMINISTIC_RE.test(node.data.code);
+    let expr = rawCall;
+    if (canMemo) {
+      const codeHash = hashString(node.data.code!);
+      const memoInputExpr = positional ? `[${callArgs}]` : callArgs;
+      expr = `(typeof __node_memo === "function" ? __node_memo(${literal(id)}, ${literal(codeHash)}, ${memoInputExpr}, () => ${rawCall}) : ${rawCall})`;
+    }
+
+    const progressLine = `  Progress.report(${Math.round((codeIndex / Math.max(codeOrderCount, 1)) * 100)}, ${literal(node.data.label || id)});`;
     codeIndex++;
-  });
+
+    return {
+      id,
+      varName: resultVar.get(id)!,
+      expr,
+      awaited: true,
+      comment: `  // node: ${node.data.label || id}`,
+      progressLine,
+    };
+  };
+
+  for (const wave of waves) {
+    const bindings = wave.map(buildNodeBinding);
+    const syncItems = bindings.filter((b) => !b.awaited);
+    const asyncItems = bindings.filter((b) => b.awaited);
+
+    for (const item of syncItems) {
+      lines.push(item.comment);
+      traceBind(item.id, item.varName, item.expr, false);
+      lines.push('');
+    }
+
+    if (asyncItems.length === 1) {
+      const item = asyncItems[0];
+      lines.push(item.comment);
+      if (item.progressLine) lines.push(item.progressLine);
+      traceBind(item.id, item.varName, item.expr, true);
+      lines.push('');
+    } else if (asyncItems.length >= 2) {
+      lines.push(`  // parallel wave (${asyncItems.length} independent nodes)`);
+      for (const item of asyncItems) {
+        if (item.progressLine) lines.push(item.progressLine);
+      }
+      const lhs = asyncItems.map((b) => b.varName).join(', ');
+      const rhs = asyncItems
+        .map((b) =>
+          trace
+            ? `    __trace_run(${literal(b.id)}, async () => (${b.expr}))`
+            : `    (async () => (${b.expr}))()`
+        )
+        .join(',\n');
+      lines.push(`  const [${lhs}] = await Promise.all([\n${rhs}\n  ]);`);
+      lines.push('');
+    }
+  }
 
   const outputs: string[] = [];
   const outputEntries: string[] = [];

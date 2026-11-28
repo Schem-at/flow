@@ -1,12 +1,18 @@
-import { test, expect, afterEach } from 'bun:test';
+import { test, expect, afterEach, afterAll } from 'bun:test';
 import { readFile } from 'node:fs/promises';
 import { createDefaultRegistry, SynthaseService } from '../../packages/core/src/index';
 import { MessageHandler } from '../../packages/core/src/worker/MessageHandler';
 import { workerDataStore } from '../../packages/core/src/worker/WorkerDataStore';
 import { loadedNucleationModule } from '../../packages/core/src/utils/schematic';
 import { executeTool } from '../src/services/toolExecution';
+import {
+  disposeExecutionWorkerPool,
+  getExecutionWorkerPoolStats,
+  runInExecutionWorker,
+} from '../src/services/workerExecutor';
 
 afterEach(() => workerDataStore.clear());
+afterAll(() => disposeExecutionWorkerPool());
 
 test('all public Nucleation exports are reachable unchanged, including animation and SDF', async () => {
   const context = await createDefaultRegistry().createContext({ kind: 'node' });
@@ -107,7 +113,38 @@ test('native transform graph rotates a saved schematic', async () => {
   expect(output.metadata.dimensions).toEqual([1,1,2]);
 });
 
-test('one-shot execution kills runaway graph code', async () => {
-  const { runInExecutionWorker } = await import('../src/services/workerExecutor');
-  await expect(runInExecutionWorker({ kind: 'script', code: 'function generate() { while (true) {} }', inputs: {}, timeout: 100 }, { timeoutMs: 200 })).rejects.toThrow(/hard timeout/i);
+test('warm worker pool reuses healthy workers and hard-kills runaway graph code', async () => {
+  const first: any = await runInExecutionWorker(
+    { kind: 'script', code: 'return 21 * 2;', inputs: {}, timeout: 5000 },
+    { timeoutMs: 10000 }
+  );
+  expect(first.success).toBe(true);
+  expect(first.result.output).toBe(42);
+  expect(getExecutionWorkerPoolStats().idle).toBeGreaterThanOrEqual(1);
+
+  const t0 = performance.now();
+  const second: any = await runInExecutionWorker(
+    { kind: 'script', code: 'return 21 * 3;', inputs: {}, timeout: 5000 },
+    { timeoutMs: 10000 }
+  );
+  const warmMs = performance.now() - t0;
+  expect(second.success).toBe(true);
+  expect(second.result.output).toBe(63);
+  expect(warmMs).toBeLessThan(500);
+
+  // Hard timeout shorter than VM soft timeout forces worker.terminate() and eviction.
+  await expect(
+    runInExecutionWorker(
+      { kind: 'script', code: 'function generate() { while (true) {} }', inputs: {}, timeout: 5000 },
+      { timeoutMs: 200 }
+    )
+  ).rejects.toThrow(/hard timeout/i);
+
+  // Pool recovers cleanly by spawning a fresh worker after the hard kill.
+  const recovered: any = await runInExecutionWorker(
+    { kind: 'script', code: 'return 99;', inputs: {}, timeout: 5000 },
+    { timeoutMs: 10000 }
+  );
+  expect(recovered.success).toBe(true);
+  expect(recovered.result.output).toBe(99);
 });

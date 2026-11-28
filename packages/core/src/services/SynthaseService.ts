@@ -18,6 +18,8 @@ export interface SynthaseOptions {
   signal?: AbortSignal;
   maxRecursionDepth?: number;
   maxImportedScripts?: number;
+  /** Enable worker-resident per-node incremental memoization (default true). */
+  useNodeCache?: boolean;
 }
 
 export interface ValidationResult {
@@ -58,7 +60,7 @@ export class SynthaseService {
     inputs: Record<string, unknown> = {},
     options: SynthaseOptions = {}
   ): Promise<ExecutionResult> {
-    const { timeout = EXECUTION_LIMITS.DEFAULT_TIMEOUT, signal } = options;
+    const { timeout = EXECUTION_LIMITS.DEFAULT_TIMEOUT, signal, useNodeCache } = options;
 
     try {
       const startTime = performance.now();
@@ -70,7 +72,7 @@ export class SynthaseService {
         compiled.functionCode,
         processedInputs,
         this.contextProviders,
-        { timeout, signal }
+        { timeout, signal, useNodeCache }
       )) as Record<string, unknown>;
 
       const executionTime = Math.round(performance.now() - startTime);

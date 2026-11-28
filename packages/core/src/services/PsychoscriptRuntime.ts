@@ -32,7 +32,250 @@ export interface PsychoscriptExecuteOptions {
   timeout?: number;
   signal?: AbortSignal;
   maxOutputBytes?: number;
+  /** Enable worker-resident per-node incremental memoization (default true). */
+  useNodeCache?: boolean;
   onAsk?: (prompt: string, options: string[], call: { key: string }) => unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Compiled Psychoscript bytecode cache + worker-resident per-node memo cache
+// ---------------------------------------------------------------------------
+
+interface CachedCompiledProgram {
+  compiled: unknown;
+  lineIndex: LineSpanIndex;
+}
+
+const MAX_COMPILED_PROGRAMS = 24;
+const compiledProgramCache = new Map<string, CachedCompiledProgram>();
+
+function getOrCompileProgram(
+  runtime: { compile(code: string): { ok: true; compiled: unknown } | { ok: false; error: unknown } },
+  fullProgram: string,
+): CachedCompiledProgram {
+  const hit = compiledProgramCache.get(fullProgram);
+  if (hit) {
+    // Refresh LRU position
+    compiledProgramCache.delete(fullProgram);
+    compiledProgramCache.set(fullProgram, hit);
+    return hit;
+  }
+  const lineIndex = buildLineSpanIndex(fullProgram);
+  const res = runtime.compile(fullProgram);
+  if (!res || !res.ok) {
+    // Let runtime.program(fullProgram) surface the standard ParseError outcome (not cached).
+    return { compiled: fullProgram, lineIndex };
+  }
+  const entry: CachedCompiledProgram = {
+    compiled: res.compiled,
+    lineIndex,
+  };
+  compiledProgramCache.set(fullProgram, entry);
+  if (compiledProgramCache.size > MAX_COMPILED_PROGRAMS) {
+    const oldest = compiledProgramCache.keys().next().value;
+    if (oldest !== undefined) compiledProgramCache.delete(oldest);
+  }
+  return entry;
+}
+
+interface NodeMemoEntry {
+  codeHash: string;
+  inputSig: string;
+  /** Stable content token propagated to downstream nodes so chained cache hits work. */
+  contentToken: string;
+  /** Pristine host-side output (native Schematics are snapshot-cloned on store & lookup). */
+  value: unknown;
+}
+
+const MAX_NODE_MEMO_ENTRIES = 48;
+const nodeMemoCache = new Map<string, NodeMemoEntry>();
+let nodeMemoCounter = 1;
+
+/** Clear all worker-resident cached node outputs (e.g. when switching flows or resetting a session). */
+export function clearNodeMemoCache(): void {
+  nodeMemoCache.clear();
+}
+
+/** Fast Rust-to-Rust clone of a native Nucleation Schematic (zero base64/NBT round-trip). */
+function cloneNativeSchematic(src: any, nuc: any): unknown {
+  if (!nuc?.Schematic || !src) return src;
+  let name = '';
+  try {
+    name = src.name?.() ?? '';
+  } catch {
+    name = '';
+  }
+  const dst = nuc.Schematic.create(name);
+  try {
+    const count = typeof src.blockCount === 'function' ? src.blockCount() : 1;
+    if (count > 0 && typeof src.boundingBoxJson === 'function' && typeof dst.copyRegion === 'function') {
+      const [x0, y0, z0, x1, y1, z1] = JSON.parse(src.boundingBoxJson()) as number[];
+      dst.copyRegion(src, x0, y0, z0, x1, y1, z1, x0, y0, z0, '[]');
+      return dst;
+    }
+  } catch {
+    // Fallback to binary round-trip if boundingBoxJson throws on an empty schematic
+    try {
+      const b64 = src.toSchematicB64?.();
+      if (b64) return nuc.Schematic.fromData(base64ToBytes(b64));
+    } catch {
+      /* empty schematic */
+    }
+  }
+  return dst;
+}
+
+/** Deep-clone mutable native Schematics inside a host value tree so cache snapshots stay pristine. */
+function snapshotValueForCache(value: unknown, nuc: any, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return value;
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    const u8 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    return new Uint8Array(u8);
+  }
+  if (isNativeSchematic(value)) return cloneNativeSchematic(value, nuc);
+  if (nativeValueType(value)) return value; // Grid2D, Field, Palette are immutable
+  if (Array.isArray(value)) return value.map((item) => snapshotValueForCache(item, nuc, depth + 1));
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = snapshotValueForCache(v, nuc, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Compute a deterministic signature for a node's VM input object (resolving handle IDs to content tokens). */
+function computeInputSignature(
+  value: unknown,
+  handleTokens: Map<string, string>,
+  depth = 0,
+): string | null {
+  if (depth > 12) return null;
+  if (value === null) return 'null';
+  if (value === undefined) return 'undef';
+  const t = typeof value;
+  if (t === 'number' || t === 'boolean' || t === 'string') return JSON.stringify(value);
+  if (value instanceof Uint8Array) {
+    // FNV-1a hash over binary bytes
+    let h = 0x811c9dc5;
+    for (let i = 0; i < value.length; i++) {
+      h ^= value[i];
+      h = Math.imul(h, 0x01000193);
+    }
+    return `u8:${value.length}:${(h >>> 0).toString(36)}`;
+  }
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const item of value) {
+      const s = computeInputSignature(item, handleTokens, depth + 1);
+      if (s === null) return null;
+      parts.push(s);
+    }
+    return `[${parts.join(',')}]`;
+  }
+  if (t === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    if (keys.length === 1 && keys[0] === 'id' && typeof obj.id === 'string') {
+      const tok = handleTokens.get(obj.id);
+      if (tok) return `hdl:${tok}`;
+      // Never falsely cache-hit on an untagged native handle (e.g. non-memoized upstream node).
+      if (/^(sch|grd|fld|pal|sim)_/.test(obj.id)) return null;
+      return `hdl:${obj.id}`;
+    }
+    keys.sort();
+    const parts: string[] = [];
+    for (const k of keys) {
+      const s = computeInputSignature(obj[k], handleTokens, depth + 1);
+      if (s === null) return null;
+      parts.push(`${JSON.stringify(k)}:${s}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  return null;
+}
+
+/** Dehydrate a cached host output back into fresh VM handles, cloning mutable Schematics & recording content tokens. */
+function dehydrateCachedOutputForVm(
+  value: unknown,
+  session: NucleationScriptSession,
+  nuc: any,
+  handleTokens: Map<string, string>,
+  tokenPrefix: string,
+  depth = 0,
+): unknown {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return value;
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (isNativeSchematic(value)) {
+    const cloned = cloneNativeSchematic(value, nuc);
+    const id = session.registerSchematic(cloned);
+    handleTokens.set(id, tokenPrefix);
+    return { __nucHandle: id, __nucKind: 'build' };
+  }
+  const ntype = nativeValueType(value);
+  if (ntype === 'Grid2D') {
+    const id = `grd_${session.nextId++}`;
+    session.grids.set(id, value);
+    handleTokens.set(id, tokenPrefix);
+    return { __nucHandle: id, __nucKind: 'grid' };
+  }
+  if (ntype === 'Field') {
+    const id = `fld_${session.nextId++}`;
+    session.fields.set(id, value);
+    handleTokens.set(id, tokenPrefix);
+    return { __nucHandle: id, __nucKind: 'field' };
+  }
+  if (ntype === 'Palette') {
+    const id = `pal_${session.nextId++}`;
+    session.palettes.set(id, value);
+    handleTokens.set(id, tokenPrefix);
+    return { __nucHandle: id, __nucKind: 'palette' };
+  }
+  if (ntype === 'TickSimulation') {
+    const id = `sim_${session.nextId++}`;
+    session.sims.set(id, value);
+    handleTokens.set(id, tokenPrefix);
+    return { __nucHandle: id, __nucKind: 'sim' };
+  }
+  if (Array.isArray(value)) {
+    return value.map((item, idx) =>
+      dehydrateCachedOutputForVm(item, session, nuc, handleTokens, `${tokenPrefix}[${idx}]`, depth + 1),
+    );
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = dehydrateCachedOutputForVm(v, session, nuc, handleTokens, `${tokenPrefix}.${k}`, depth + 1);
+  }
+  return out;
+}
+
+/** Tag all newly produced VM handle IDs from a node's output with stable content tokens. */
+function tagVmOutputHandles(
+  value: unknown,
+  handleTokens: Map<string, string>,
+  tokenPrefix: string,
+  depth = 0,
+): void {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return;
+  if (value instanceof Uint8Array) return;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length === 1 && keys[0] === 'id' && typeof obj.id === 'string') {
+    handleTokens.set(obj.id, tokenPrefix);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      tagVmOutputHandles(value[i], handleTokens, `${tokenPrefix}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  for (const k of keys) {
+    tagVmOutputHandles(obj[k], handleTokens, `${tokenPrefix}.${k}`, depth + 1);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +774,13 @@ class McfunctionBuilder {
   toString() { return this._lines.join("\\n") + "\\n"; }
 }
 const Mcfunction = { builder: () => new McfunctionBuilder() };
+async function __node_memo(nodeId, codeHash, inputVal, fn) {
+  const hit = __flow.cacheLookup(nodeId, codeHash, inputVal);
+  if (hit && hit.hit) return __hydrateValue(hit.value);
+  const out = await fn();
+  __flow.cacheStore(nodeId, codeHash, inputVal, out);
+  return out;
+}
 const __hostNow = () => __flow.now();
 const globalThis = Object.freeze({
   Math,
@@ -552,6 +802,7 @@ function dehydrateInputsForVm(
   value: unknown,
   session: NucleationScriptSession,
   nuc: any,
+  handleTokens?: Map<string, string>,
   depth = 0,
 ): unknown {
   if (depth > 16 || value === null || value === undefined || typeof value !== 'object') {
@@ -575,7 +826,16 @@ function dehydrateInputsForVm(
       value.format === 'litematic'
         ? nuc.Schematic.fromLitematic(bytes)
         : nuc.Schematic.fromData(bytes);
-    return { __nucHandle: session.registerSchematic(native), __nucKind: 'build' };
+    const id = session.registerSchematic(native);
+    if (handleTokens) {
+      let h = 0x811c9dc5;
+      for (let i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 0x01000193);
+      }
+      handleTokens.set(id, `in:${value.format}:${bytes.length}:${(h >>> 0).toString(36)}`);
+    }
+    return { __nucHandle: id, __nucKind: 'build' };
   }
 
   // Compat SchematicWrapper ({ native }) or raw native Schematic
@@ -607,14 +867,14 @@ function dehydrateInputsForVm(
   }
 
   if (Array.isArray(value)) {
-    return value.map((item) => dehydrateInputsForVm(item, session, nuc, depth + 1));
+    return value.map((item) => dehydrateInputsForVm(item, session, nuc, handleTokens, depth + 1));
   }
 
   const proto = Object.getPrototypeOf(value);
   if (proto === Object.prototype || proto === null) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = dehydrateInputsForVm(v, session, nuc, depth + 1);
+      out[k] = dehydrateInputsForVm(v, session, nuc, handleTokens, depth + 1);
     }
     return out;
   }
@@ -693,7 +953,8 @@ export async function executeInPsychoscript(
   }
 
   const session = new NucleationScriptSession({ nuc: nuc ?? undefined });
-  const vmInputs = dehydrateInputsForVm(inputs, session, nuc) as Record<string, unknown>;
+  const handleTokens = new Map<string, string>();
+  const vmInputs = dehydrateInputsForVm(inputs, session, nuc, handleTokens) as Record<string, unknown>;
 
   const logger = contextProviders.Logger as
     | { info?: (m: string) => void; warn?: (m: string) => void; error?: (m: string) => void; debug?: (m: string) => void; log?: (m: string) => void }
@@ -713,9 +974,48 @@ export async function executeInPsychoscript(
 
   const textEncoder = new TextEncoder();
   const textDecoder = new TextDecoder();
+  const useNodeCache = options.useNodeCache !== false;
 
   const __flow = {
     getInputs: Host.fn(() => vmInputs),
+    cacheLookup: Host.fn(([nodeId, codeHash, inputVal]) => {
+      if (!useNodeCache) return { hit: false };
+      const id = String(nodeId);
+      const hash = String(codeHash);
+      const entry = nodeMemoCache.get(id);
+      if (!entry || entry.codeHash !== hash) return { hit: false };
+      const sig = computeInputSignature(inputVal, handleTokens);
+      if (sig === null || sig !== entry.inputSig) return { hit: false };
+      // Refresh LRU
+      nodeMemoCache.delete(id);
+      nodeMemoCache.set(id, entry);
+      const dehydrated = dehydrateCachedOutputForVm(
+        entry.value,
+        session,
+        nuc,
+        handleTokens,
+        entry.contentToken,
+      );
+      return { hit: true, value: dehydrated };
+    }),
+    cacheStore: Host.fn(([nodeId, codeHash, inputVal, outputVal]) => {
+      if (!useNodeCache) return false;
+      const id = String(nodeId);
+      const hash = String(codeHash);
+      const sig = computeInputSignature(inputVal, handleTokens);
+      if (sig === null) return false;
+      session.flushAll();
+      const rehydrated = rehydrateOutputsFromVm(outputVal, session);
+      const snapshot = snapshotValueForCache(rehydrated, nuc);
+      const contentToken = `m${nodeMemoCounter++}`;
+      tagVmOutputHandles(outputVal, handleTokens, contentToken);
+      nodeMemoCache.set(id, { codeHash: hash, inputSig: sig, contentToken, value: snapshot });
+      if (nodeMemoCache.size > MAX_NODE_MEMO_ENTRIES) {
+        const oldest = nodeMemoCache.keys().next().value;
+        if (oldest !== undefined) nodeMemoCache.delete(oldest);
+      }
+      return true;
+    }),
     now: Host.fn(() => {
       try {
         return Number(hostNowFn());
@@ -917,9 +1217,9 @@ export async function executeInPsychoscript(
 
   // Assemble the confined program: Nucleation prelude + Flow prelude + compiled block/flow runner.
   const fullProgram = `${SCRIPT_PRELUDE}\n${FLOW_SCRIPT_PRELUDE}\nconst __entry = ${functionCode};\nconst __hydrated = __hydrateValue(__flow.getInputs());\nreturn await __entry(__hydrated);\n`;
-  const lineIndex = buildLineSpanIndex(fullProgram);
+  const { compiled, lineIndex } = getOrCompileProgram(runtime as any, fullProgram);
 
-  const prog = runtime.program(fullProgram);
+  const prog = runtime.program(compiled as any);
   const outcome = (await prog.run({ signal: options.signal })) as any;
 
   // Flush any remaining auto-batched setBlocksRaw writes before unwrapping handles.

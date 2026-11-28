@@ -12,6 +12,7 @@ export { PolymeraseEngine, default as Engine, type EngineOptions } from './Engin
 export {
   SynthaseService,
   executeInPsychoscript,
+  clearNodeMemoCache,
   normalizeBlockId,
   type SynthaseOptions,
   type ValidationResult,
@@ -34,6 +35,7 @@ export {
   SYNTHASE_BASE_CONTEXT_KEYS,
   compileFlow,
   hashFlow,
+  hashFlowStructure,
   FlowCompileError,
   contractToTypeScript,
   composeBlockSource,

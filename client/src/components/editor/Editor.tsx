@@ -18,8 +18,8 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import type { Edge } from '@xyflow/react';
-import type { TracedResult } from '@flow/core';
-import { isAssetNodeData, assetNodeValue, inputDefault, validateToolInputs, compileFlow, compileBlock, FlowCompileError } from '@flow/core';
+import type { CompiledFlow, TracedResult } from '@flow/core';
+import { isAssetNodeData, assetNodeValue, inputDefault, validateToolInputs, compileFlow, compileBlock, hashFlowStructure, FlowCompileError } from '@flow/core';
 import { type FlowNode } from '../../store/flowStore';
 import {
   collectFlowInputs,
@@ -722,6 +722,10 @@ export function Editor() {
   // Last raw (pre-resolve) trace value per node — lets live mode repaint only
   // what actually changed, instead of a drift-prone separate staleness graph.
   const lastTraceRef = useRef<Record<string, unknown>>({});
+  // Structure-only fold cache: slider drags / input value edits hit the cached
+  // folded source (skipping Sucrase + graph folding) so Psychoscript's compiled
+  // bytecode cache also gets a 100% cache hit in the worker.
+  const foldCacheRef = useRef<{ key: string; compiled: CompiledFlow } | null>(null);
   const runUnifiedFlow = useCallback(
     async (opts: { onlyStale?: boolean } = {}): Promise<void> => {
       const onlyStale = !!opts.onlyStale;
@@ -740,12 +744,18 @@ export function Editor() {
       // 1. COLLECT input values exactly as compileTool names them.
       let inputValues: Record<string, unknown>;
 
-      // 2. FOLD with trace. A compile error means the graph is incomplete /
-      //    mid-edit — surface it, keep the canvas, bail.
-      let compiled;
+      // 2. FOLD with trace (cached by graph structure + code so slider drags skip recompiling).
+      let compiled: CompiledFlow;
       try {
         inputValues = validateToolInputs({ nodes, edges }, collectFlowInputs(nodes));
-        compiled = compileFlow({ nodes: nodes as never, edges: edges as never }, { trace: true });
+        const flowArg = { nodes: nodes as never, edges: edges as never };
+        const structKey = `${hashFlowStructure(flowArg)}:trace`;
+        if (foldCacheRef.current?.key === structKey) {
+          compiled = foldCacheRef.current.compiled;
+        } else {
+          compiled = compileFlow(flowArg, { trace: true });
+          foldCacheRef.current = { key: structKey, compiled };
+        }
       } catch (err) {
         const message = (err as Error)?.message || 'Flow could not be compiled';
         if (err instanceof FlowCompileError) {
@@ -837,10 +847,25 @@ export function Editor() {
       const outputs = traced.__outputs ?? {};
       const nodeById = new Map(nodes.map((n) => [n.id, n]));
 
-      // 4. DISTRIBUTE the per-node trace onto the canvas. In live mode, only
-      //    the stale nodes repaint — a fresh node's trace value is identical,
-      //    so skipping it avoids re-resolving its (possibly heavy) schematic
-      //    handles every keystroke.
+      // 4. DISTRIBUTE the per-node trace & outputs onto the canvas, resolving
+      //    shared schematic handles ONCE in parallel (deduped across trace +
+      //    viewers + outputs) instead of sequential worker round-trips.
+      const handleMemo = new Map<string, Promise<unknown>>();
+      const resolveHandleTree = async (raw: unknown): Promise<unknown> => {
+        try {
+          return await workerClient.resolveSchematicHandles(
+            raw,
+            (id) => workerClient.getData(id),
+            0,
+            new WeakSet(),
+            handleMemo
+          );
+        } catch {
+          return raw;
+        }
+      };
+
+      const traceTasks: Array<Promise<void>> = [];
       for (const [nodeId, entry] of Object.entries(trace)) {
         const node = nodeById.get(nodeId);
         if (!node) continue;
@@ -866,35 +891,32 @@ export function Editor() {
           continue;
         }
 
-        setExecutingNodeId(nodeId);
-        // Deep-resolve any nested { _schematicHandle } to serialized preview data
-        // so viewers / the canvas can render schematics.
-        let value: unknown = entry.value;
-        try {
-          value = await workerClient.resolveSchematicHandles(value);
-        } catch {
-          /* keep raw value if a handle can't be resolved */
-        }
-
-        const output = traceValueToCache(value);
-        setNodeExecutionStatus(nodeId, 'completed', output, undefined, Math.round(entry.ms));
+        traceTasks.push(
+          (async () => {
+            const value = await resolveHandleTree(entry.value);
+            const output = traceValueToCache(value);
+            setNodeExecutionStatus(nodeId, 'completed', output, undefined, Math.round(entry.ms));
+          })()
+        );
       }
 
-      // 5. OUTPUT nodes ← __outputs (resolving nested handles too).
+      // 5. OUTPUT nodes ← __outputs (sharing the same deduped handleMemo).
       const outputNames = collectOutputNames(nodes);
       for (const [nodeId, name] of outputNames) {
         if (!(name in outputs)) continue;
         const changed = traceSig(lastTraceRef.current[`out:${nodeId}`]) !== traceSig(outputs[name]);
         lastTraceRef.current[`out:${nodeId}`] = outputs[name];
         if (onlyStale && !changed) continue;
-        let value: unknown = outputs[name];
-        try {
-          value = await workerClient.resolveSchematicHandles(value);
-        } catch {
-          /* keep raw */
-        }
-        setNodeExecutionStatus(nodeId, 'completed', { output: value, default: value });
+        const rawOut = outputs[name];
+        traceTasks.push(
+          (async () => {
+            const value = await resolveHandleTree(rawOut);
+            setNodeExecutionStatus(nodeId, 'completed', { output: value, default: value });
+          })()
+        );
       }
+
+      await Promise.all(traceTasks);
 
       addExecutionLog('[OK] Run complete');
       setIsExecuting(false);

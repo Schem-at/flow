@@ -8,6 +8,7 @@ export {
 } from './SynthaseService.js';
 export {
   executeInPsychoscript,
+  clearNodeMemoCache,
   normalizeBlockId,
   type PsychoscriptExecuteOptions,
 } from './PsychoscriptRuntime.js';
