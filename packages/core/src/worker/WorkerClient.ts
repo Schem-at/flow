@@ -66,6 +66,7 @@ export class WorkerClient {
   }>();
   private eventListeners = new Map<string, Set<EventCallback>>();
   private initPromise: Promise<void> | null = null;
+  private execTail: Promise<void> | null = null;
   private workerFactory: (() => Worker) | null = null;
 
   constructor(options: WorkerClientOptions = {}) {
@@ -201,11 +202,21 @@ export class WorkerClient {
    * Initialize the worker
    */
   private async initializeWorker(): Promise<void> {
-    await this.sendMessage(MESSAGE_TYPES.INITIALIZE, {
-      customContextProviders: this.config.customContextProviders || {},
-    });
-    this.state = WORKER_STATES.READY;
-    this.emit('ready', undefined);
+    try {
+      await this.sendMessage(
+        MESSAGE_TYPES.INITIALIZE,
+        {
+          customContextProviders: this.config.customContextProviders || {},
+        },
+        { timeoutMs: 30000 }
+      );
+      this.state = WORKER_STATES.READY;
+      this.emit('ready', undefined);
+    } catch (error) {
+      this.state = WORKER_STATES.ERROR;
+      this.emit('error', error);
+      throw error;
+    }
   }
 
   /**
@@ -234,6 +245,22 @@ export class WorkerClient {
     });
   }
 
+  /** Serialize concurrent executions so overlapping auto-runs/clicks wait cleanly instead of failing. */
+  private enqueueExecution<T>(task: () => Promise<T>): Promise<T> {
+    const prev = this.execTail;
+    const next = prev ? prev.then(task, task) : task();
+    const tail = next.then(
+      () => {
+        if (this.execTail === tail) this.execTail = null;
+      },
+      () => {
+        if (this.execTail === tail) this.execTail = null;
+      }
+    );
+    this.execTail = tail;
+    return next;
+  }
+
   /**
    * Execute a script in the worker
    */
@@ -242,45 +269,47 @@ export class WorkerClient {
     inputs: Record<string, unknown> = {},
     options: { timeout?: number; returnHandles?: boolean } = {}
   ): Promise<ExecutionResult> {
-    if (this.state === WORKER_STATES.INITIALIZING) {
-      await this.waitForReady();
-    }
-    if (this.state !== WORKER_STATES.READY) {
-      throw new Error(`Worker not ready. Current state: ${this.state}`);
-    }
-
-    const timeout = options.timeout || 60000;
-
-    try {
-      this.state = WORKER_STATES.EXECUTING;
-      this.emit('executionStart', undefined);
-
-      const result = await this.sendMessage(MESSAGE_TYPES.EXECUTE_SCRIPT, {
-        code,
-        inputs,
-        options: {
-          timeout,
-          returnHandles: options.returnHandles,
-        },
-      }, {
-        // Hard timeout: if the worker never responds (e.g. a tight sync
-        // loop), terminate it and respawn instead of leaving a zombie.
-        timeoutMs: timeout + EXECUTION_KILL_GRACE_MS,
-        killOnTimeout: true,
-      }) as ExecutionResult;
-
-      this.state = WORKER_STATES.READY;
-      this.emit('executionSuccess', result);
-
-      return result;
-    } catch (error) {
-      // Don't clobber the state if a kill/respawn is in progress
-      if (this.state === WORKER_STATES.EXECUTING) {
-        this.state = WORKER_STATES.READY;
+    return this.enqueueExecution(async () => {
+      if (this.state === WORKER_STATES.INITIALIZING) {
+        await this.waitForReady();
       }
-      this.emit('executionError', error);
-      throw error;
-    }
+      if (this.state !== WORKER_STATES.READY) {
+        throw new Error(`Worker not ready. Current state: ${this.state}`);
+      }
+
+      const timeout = options.timeout || 60000;
+
+      try {
+        this.state = WORKER_STATES.EXECUTING;
+        this.emit('executionStart', undefined);
+
+        const result = await this.sendMessage(MESSAGE_TYPES.EXECUTE_SCRIPT, {
+          code,
+          inputs,
+          options: {
+            timeout,
+            returnHandles: options.returnHandles,
+          },
+        }, {
+          // Hard timeout: if the worker never responds (e.g. a tight sync
+          // loop), terminate it and respawn instead of leaving a zombie.
+          timeoutMs: timeout + EXECUTION_KILL_GRACE_MS,
+          killOnTimeout: true,
+        }) as ExecutionResult;
+
+        this.state = WORKER_STATES.READY;
+        this.emit('executionSuccess', result);
+
+        return result;
+      } catch (error) {
+        // Don't clobber the state if a kill/respawn is in progress
+        if (this.state === WORKER_STATES.EXECUTING) {
+          this.state = WORKER_STATES.READY;
+        }
+        this.emit('executionError', error);
+        throw error;
+      }
+    });
   }
 
   /**
@@ -295,44 +324,46 @@ export class WorkerClient {
     outputNodeIds: string[],
     options: { timeout?: number } = {}
   ): Promise<SubflowResult> {
-    if (this.state === WORKER_STATES.INITIALIZING) {
-      await this.waitForReady();
-    }
-    if (this.state !== WORKER_STATES.READY) {
-      throw new Error(`Worker not ready. Current state: ${this.state}`);
-    }
-
-    const timeout = options.timeout || 60000;
-
-    try {
-      this.state = WORKER_STATES.EXECUTING;
-      this.emit('executionStart', undefined);
-
-      const result = await this.sendMessage(MESSAGE_TYPES.EXECUTE_FLOW, {
-        nodes,
-        edges,
-        inputs,
-        outputNodeIds,
-        options: {
-          timeout,
-        },
-      }, {
-        timeoutMs: timeout + EXECUTION_KILL_GRACE_MS,
-        killOnTimeout: true,
-      }) as SubflowResult;
-
-      this.state = WORKER_STATES.READY;
-      this.emit('executionSuccess', result);
-
-      return result;
-    } catch (error) {
-      // Don't clobber the state if a kill/respawn is in progress
-      if (this.state === WORKER_STATES.EXECUTING) {
-        this.state = WORKER_STATES.READY;
+    return this.enqueueExecution(async () => {
+      if (this.state === WORKER_STATES.INITIALIZING) {
+        await this.waitForReady();
       }
-      this.emit('executionError', error);
-      throw error;
-    }
+      if (this.state !== WORKER_STATES.READY) {
+        throw new Error(`Worker not ready. Current state: ${this.state}`);
+      }
+
+      const timeout = options.timeout || 60000;
+
+      try {
+        this.state = WORKER_STATES.EXECUTING;
+        this.emit('executionStart', undefined);
+
+        const result = await this.sendMessage(MESSAGE_TYPES.EXECUTE_FLOW, {
+          nodes,
+          edges,
+          inputs,
+          outputNodeIds,
+          options: {
+            timeout,
+          },
+        }, {
+          timeoutMs: timeout + EXECUTION_KILL_GRACE_MS,
+          killOnTimeout: true,
+        }) as SubflowResult;
+
+        this.state = WORKER_STATES.READY;
+        this.emit('executionSuccess', result);
+
+        return result;
+      } catch (error) {
+        // Don't clobber the state if a kill/respawn is in progress
+        if (this.state === WORKER_STATES.EXECUTING) {
+          this.state = WORKER_STATES.READY;
+        }
+        this.emit('executionError', error);
+        throw error;
+      }
+    });
   }
 
   /**

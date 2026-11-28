@@ -778,14 +778,23 @@ export function Editor() {
       // re-compiling each node's source, instead of flagging every code node.
       const flagFoldedError = (execError: ReturnType<typeof parseExecutionError>) => {
         const culprits = compileCulprits(nodes, compileBlock);
+        const flagged = new Set<string>();
         if (culprits.length) {
           for (const c of culprits) {
+            flagged.add(c.id);
             setNodeExecutionStatus(c.id, 'error', undefined, parseExecutionError(c.error));
           }
         } else {
           // No single node is at fault — the failure is in the fold itself.
           for (const node of nodes.filter((n) => n.type === 'code')) {
+            flagged.add(node.id);
             setNodeExecutionStatus(node.id, 'error', undefined, execError);
+          }
+        }
+        // Never leave non-errored nodes stuck in 'pending' after a failed run.
+        for (const node of nodes) {
+          if (!flagged.has(node.id) && useFlowStore.getState().nodeCache[node.id]?.status === 'pending') {
+            setNodeExecutionStatus(node.id, 'idle');
           }
         }
       };

@@ -37,6 +37,12 @@ export function getSharedWorkerClient(): WorkerClient {
   return sharedClient;
 }
 
+// Pre-warm the Web Worker & Nucleation WASM as soon as the module loads in the browser
+// so it is already READY by the time the user hits Run or drags a slider.
+if (typeof window !== 'undefined' && typeof Worker !== 'undefined') {
+  getSharedWorkerClient();
+}
+
 export function useLocalExecutor() {
   const workerClient = getSharedWorkerClient();
   const { addExecutionLog } = useFlowStore();

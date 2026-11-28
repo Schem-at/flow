@@ -3,11 +3,11 @@
   "version": "0.13.0",
   "description": "A high-performance Minecraft schematic parser and utility library",
   "type": "module",
-  "main": "index.mjs",
+  "main": "index.bundle.mjs",
   "exports": {
     ".": {
       "types": "./index.d.ts",
-      "default": "./index.mjs"
+      "default": "./index.bundle.mjs"
     },
     "./design": {
       "types": "./veneer/design.d.ts",
