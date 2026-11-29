@@ -3,7 +3,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, extname, resolve } from 'node:path';
+import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   loadedNucleationModule,
@@ -33,8 +33,8 @@ export interface WrittenOutput {
 
 /**
  * Load the Nucleation WASM module from:
- * 1. Explicit `customPath`,
- * 2. `process.env.NUCLEATION_MODULE`,
+ * 1. Explicit `customPath` (throws if it does not exist),
+ * 2. `process.env.NUCLEATION_MODULE` (throws if it does not exist),
  * 3. Bundled sibling `./nucleation/index.bundle.mjs` (alongside `dist/flow-cli.mjs`),
  * 4. Standard `import('nucleation')`.
  */
@@ -43,10 +43,26 @@ export async function ensureNucleationLoaded(customPath?: string): Promise<unkno
     const existing = loadedNucleationModule();
     if (existing) return existing;
   }
-  const candidates: string[] = [];
-  if (customPath) candidates.push(customPath);
-  if (process.env.NUCLEATION_MODULE) candidates.push(process.env.NUCLEATION_MODULE);
+  // A location the caller named must be used or fail: falling back to the
+  // bundled copy would silently run a different Nucleation build.
+  const named: Array<[string, string]> = [];
+  if (customPath) named.push(['nucleation path', customPath]);
+  if (process.env.NUCLEATION_MODULE) named.push(['NUCLEATION_MODULE', process.env.NUCLEATION_MODULE]);
+  for (const [source, location] of named) {
+    let href = location;
+    if (!location.startsWith('file://')) {
+      const abs = resolve(location);
+      if (!existsSync(abs)) {
+        throw new Error(`Nucleation module not found at ${abs} (from ${source})`);
+      }
+      href = pathToFileURL(abs).href;
+    }
+    const mod = await import(href);
+    setNucleationModule(mod);
+    return mod;
+  }
 
+  const candidates: string[] = [];
   const here = dirname(fileURLToPath(import.meta.url));
   candidates.push(
     resolve(here, 'nucleation/index.bundle.mjs'),
@@ -56,12 +72,6 @@ export async function ensureNucleationLoaded(customPath?: string): Promise<unkno
   );
 
   for (const candidate of candidates) {
-    if (!candidate) continue;
-    if (candidate.startsWith('file://')) {
-      const mod = await import(candidate);
-      setNucleationModule(mod);
-      return mod;
-    }
     const abs = resolve(candidate);
     if (existsSync(abs)) {
       const mod = await import(pathToFileURL(abs).href);
@@ -121,21 +131,27 @@ export function formatFromExtension(filePath: string): ExportFormat | undefined 
   }
 }
 
-/** Load a flow file, resolve `@file` inputs, initialize Nucleation, and execute. */
+/**
+ * Load a flow file (or take an already-loaded flow), resolve `@file` inputs,
+ * initialize Nucleation, and execute.
+ */
 export async function runFlowFile(
-  filePath: string,
+  source: string | FlowLike,
   options: RunFlowFileOptions = {},
 ): Promise<FlowRunResult> {
   let nuc = options.nucleation;
   if (!nuc) {
+    const named = Boolean(options.nucleationPath || process.env.NUCLEATION_MODULE);
     try {
       nuc = await ensureNucleationLoaded(options.nucleationPath);
-    } catch {
-      // Allow pure-JS flows to run even without WASM available.
+    } catch (err) {
+      // Pure-JS flows can run without WASM; `runFlow` reports the load
+      // failure if the run then fails. A location the caller named must work.
+      if (named) throw err;
     }
   }
 
-  const flow = await loadFlowFile(filePath);
+  const flow = typeof source === 'string' ? await loadFlowFile(source) : source;
   const inputs: Record<string, unknown> = { ...(options.inputs ?? {}) };
 
   if (options.inputFiles) {
@@ -160,19 +176,55 @@ export async function runFlowFile(
   });
 }
 
-/** Write primary or all outputs from a FlowRunResult to disk (or `-` stdout). */
+/** Reduce a flow-supplied filename to a single safe path segment. */
+function safeFileName(name: string, fallback: string): string {
+  const last = name.split(/[\\/]/).pop() ?? '';
+  // eslint-disable-next-line no-control-regex
+  const cleaned = last.replace(/[\u0000-\u001f]/g, '').trim();
+  if (cleaned && cleaned !== '.' && cleaned !== '..') return cleaned;
+  const fb = (fallback.split(/[\\/]/).pop() ?? '').trim();
+  return fb && fb !== '.' && fb !== '..' ? fb : 'output';
+}
+
+/** Pick a name not yet in `used` (case-insensitively), suffixing `-2`, `-3`, … */
+function uniqueFileName(name: string, used: Set<string>): string {
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let candidate = name;
+  for (let n = 2; used.has(candidate.toLowerCase()); n++) candidate = `${stem}-${n}${ext}`;
+  used.add(candidate.toLowerCase());
+  return candidate;
+}
+
+/**
+ * Write one output (`out`, or `-` for stdout) and/or every output (`outDir`)
+ * from a FlowRunResult. With several outputs, `out` needs `outputKey`.
+ */
 export function writeFlowOutputs(
   result: FlowRunResult,
-  options: { out?: string; outDir?: string; format?: ExportFormat },
+  options: { out?: string; outDir?: string; format?: ExportFormat; outputKey?: string },
 ): WrittenOutput[] {
   const written: WrittenOutput[] = [];
 
   if (options.out) {
-    if (result.primaryKey === null) {
+    const keys = Object.keys(result.outputs);
+    let key = options.outputKey;
+    if (key !== undefined) {
+      if (!Object.prototype.hasOwnProperty.call(result.outputs, key)) {
+        throw new Error(`Unknown output "${key}". Available outputs: ${keys.join(', ') || '(none)'}`);
+      }
+    } else if (keys.length === 0) {
       throw new Error('Flow produced no outputs to write');
+    } else if (keys.length > 1) {
+      throw new Error(
+        `Flow produced ${keys.length} outputs (${keys.join(', ')}); choose one with --output-key NAME or write them all with --out-dir`,
+      );
+    } else {
+      key = keys[0];
     }
     const fmt = options.format ?? (options.out === '-' ? undefined : formatFromExtension(options.out));
-    const serialized = serializeOutput(result.primaryOutput, fmt, result.primaryKey);
+    const serialized = serializeOutput(result.outputs[key], fmt, key);
     if (options.out === '-') {
       process.stdout.write(serialized.bytes);
     } else {
@@ -181,7 +233,7 @@ export function writeFlowOutputs(
       writeFileSync(abs, serialized.bytes);
     }
     written.push({
-      key: result.primaryKey,
+      key,
       path: options.out,
       format: serialized.format,
       byteLength: serialized.bytes.byteLength,
@@ -191,9 +243,16 @@ export function writeFlowOutputs(
   if (options.outDir) {
     const dir = resolve(options.outDir);
     mkdirSync(dir, { recursive: true });
+    const used = new Set<string>();
     for (const [key, val] of Object.entries(result.outputs)) {
       const serialized = serializeOutput(val, options.format, key);
-      const dest = resolve(dir, serialized.filename);
+      // Filenames come from the flow, which may be untrusted: keep only the
+      // final path segment so nothing can be written outside `dir`.
+      const name = uniqueFileName(safeFileName(serialized.filename, key), used);
+      const dest = resolve(dir, name);
+      if (!dest.startsWith(dir + sep)) {
+        throw new Error(`Refusing to write output "${key}" outside ${dir}`);
+      }
       writeFileSync(dest, serialized.bytes);
       written.push({
         key,

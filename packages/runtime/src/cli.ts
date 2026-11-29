@@ -25,10 +25,11 @@ const USAGE = `usage: flow-run <file.flow|file.json|-> [options]
 Execute, inspect, or pack a Flow graph headlessly with Nucleation WASM + Psychoscript.
 
 Options:
-  -i, --input KEY=VALUE       Set a flow input (auto-parses numbers/booleans/JSON;
-                              prefix with @path to load a file as bytes/text/JSON)
+  -i, --input KEY=VALUE       Set a flow input, parsed according to the input's declared
+                              type (prefix with @path to load a file as bytes/text/JSON)
       --input-file KEY=PATH   Load a file from disk into input KEY
-  -o, --out PATH              Write primary output to PATH (or '-' for stdout)
+  -o, --out PATH              Write the flow's output to PATH (or '-' for stdout)
+      --output-key NAME       Which output -o writes when the flow has several
       --out-dir DIR           Write all named outputs into DIR
   -f, --format FMT            Output format: schem|litematic|mcstructure|snapshot|png|mcfunction|json|txt|zip
       --inspect               Inspect inputs, outputs, nodes, and assets without running
@@ -55,6 +56,29 @@ function parseScalarValue(raw: string): unknown {
   return raw;
 }
 
+/** Parse a `-i KEY=VALUE` string according to the input's declared type. */
+function coerceInputValue(key: string, raw: string, kind: string | undefined): unknown {
+  switch (kind) {
+    case 'string':
+    case 'username':
+    case 'block':
+      return raw;
+    case 'number': {
+      const n = Number(raw);
+      if (raw.trim() === '' || !Number.isFinite(n)) {
+        throw new Error(`Input "${key}" expects a number, got "${raw}"`);
+      }
+      return n;
+    }
+    case 'boolean':
+      if (raw === 'true' || raw === '1') return true;
+      if (raw === 'false' || raw === '0') return false;
+      throw new Error(`Input "${key}" expects true or false, got "${raw}"`);
+    default:
+      return parseScalarValue(raw);
+  }
+}
+
 function splitKeyValue(spec: string, flag: string): [string, string] {
   const idx = spec.indexOf('=');
   if (idx <= 0) {
@@ -71,9 +95,10 @@ async function main(): Promise<void> {
   }
 
   let filePath: string | null = null;
-  const inputs: Record<string, unknown> = {};
+  const rawInputs: Array<[string, string]> = [];
   const inputFiles: Record<string, string> = {};
   let out: string | undefined;
+  let outputKey: string | undefined;
   let outDir: string | undefined;
   let format: ExportFormat | undefined;
   let inspect = false;
@@ -95,13 +120,15 @@ async function main(): Promise<void> {
       if (v.startsWith('@') && v.length > 1) {
         inputFiles[k] = v.slice(1);
       } else {
-        inputs[k] = parseScalarValue(v);
+        rawInputs.push([k, v]);
       }
     } else if (arg === '--input-file') {
       const [k, p] = splitKeyValue(next(), arg);
       inputFiles[k] = p;
     } else if (arg === '-o' || arg === '--out') {
       out = next();
+    } else if (arg === '--output-key') {
+      outputKey = next();
     } else if (arg === '--out-dir') {
       outDir = next();
     } else if (arg === '-f' || arg === '--format') {
@@ -181,7 +208,16 @@ async function main(): Promise<void> {
     return;
   }
 
-  const result = await runFlowFile(filePath, {
+  // Load once (stdin can only be read once) so inputs can be typed from the
+  // flow's own contract before running.
+  const flow = await loadFlowFile(filePath);
+  const kinds = new Map<string, string>();
+  for (const inp of inspectFlow(flow).inputs) kinds.set(inp.id, inp.type);
+  for (const inp of inspectFlow(flow).inputs) kinds.set(inp.name, inp.type);
+  const inputs: Record<string, unknown> = {};
+  for (const [k, v] of rawInputs) inputs[k] = coerceInputValue(k, v, kinds.get(k));
+
+  const result = await runFlowFile(flow, {
     inputs,
     inputFiles,
     timeout,
@@ -194,7 +230,7 @@ async function main(): Promise<void> {
     },
   });
 
-  const written = writeFlowOutputs(result, { out, outDir, format });
+  const written = writeFlowOutputs(result, { out, outDir, format, outputKey });
 
   if (out === '-') {
     // Raw output bytes own stdout; diagnostics go to stderr.

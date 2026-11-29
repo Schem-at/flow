@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { beforeAll, describe, it, expect } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -10,7 +10,69 @@ import {
   serializeOutput,
   type FlowLike,
 } from '../index.js';
-import { runFlowFile, writeFlowOutputs } from '../node.js';
+import { ensureNucleationLoaded, runFlowFile, writeFlowOutputs } from '../node.js';
+import type { FlowRunResult } from '../index.js';
+
+const pkgRoot = resolve(import.meta.dirname, '../..');
+const cliBundle = resolve(pkgRoot, 'dist/flow-cli.mjs');
+
+function newestMtime(dir: string): number {
+  let newest = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === '__tests__' || entry.name === 'node_modules') continue;
+    const full = join(dir, entry.name);
+    newest = Math.max(newest, entry.isDirectory() ? newestMtime(full) : statSync(full).mtimeMs);
+  }
+  return newest;
+}
+
+// The CLI tests run the built standalone bundle, which is not checked in:
+// build it when it is missing or older than the sources it is built from.
+beforeAll(() => {
+  const sources = Math.max(
+    newestMtime(resolve(pkgRoot, 'src')),
+    newestMtime(resolve(pkgRoot, '../core/src')),
+  );
+  if (!existsSync(cliBundle) || statSync(cliBundle).mtimeMs < sources) {
+    execFileSync('bun', ['scripts/build.mjs'], { cwd: pkgRoot, stdio: 'pipe' });
+  }
+}, 300_000);
+
+function fakeResult(outputs: Record<string, unknown>): FlowRunResult {
+  const keys = Object.keys(outputs);
+  return {
+    flow: { nodes: [], edges: [] },
+    outputs,
+    primaryKey: keys[0] ?? null,
+    primaryOutput: keys.length ? outputs[keys[0]] : undefined,
+    logs: [],
+    stats: { compileMs: 0, runMs: 0, totalMs: 0, nodeCount: 0, hash: '' },
+  };
+}
+
+function makeKindFlow(): FlowLike {
+  return {
+    nodes: [
+      { id: 'in_t', type: 'input', data: { label: 'tag', inputType: 'text', value: 'a' } },
+      {
+        id: 'kind',
+        type: 'script',
+        data: {
+          label: 'Kind',
+          code: `
+const tag = input.text('tag', 'a');
+return { kind: typeof tag };
+`,
+        },
+      },
+      { id: 'out', type: 'output', data: { label: 'kind' } },
+    ],
+    edges: [
+      { source: 'in_t', target: 'kind', targetHandle: 'tag' },
+      { source: 'kind', target: 'out' },
+    ],
+  };
+}
 
 function makeTowerFlow(): FlowLike & { metadata: { name: string; schemaVersion: number } } {
   return {
@@ -144,11 +206,6 @@ return { blocks: build.blockCount() };
   });
 
   it('executes the built standalone dist/flow-cli.mjs from an isolated temp directory', () => {
-    const cliBundle = resolve(import.meta.dirname, '../../dist/flow-cli.mjs');
-    if (!existsSync(cliBundle)) {
-      throw new Error(`Expected built CLI bundle at ${cliBundle} — run build first`);
-    }
-
     const dir = mkdtempSync(join(tmpdir(), 'flow-cli-e2e-'));
     try {
       const flowPath = join(dir, 'tower.flow');
@@ -176,6 +233,143 @@ return { blocks: build.blockCount() };
       const bytes = readFileSync(outSchem);
       expect(bytes[0]).toBe(0x1f);
       expect(bytes[1]).toBe(0x8b);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('serializeOutput', () => {
+  const envelope = { data: new Uint8Array([1, 2, 3, 4]), format: 'litematic', filename: 'a.litematic' };
+
+  it('passes an export envelope through in its own format', () => {
+    const out = serializeOutput(envelope, 'litematic', 'x');
+    expect(out.filename).toBe('a.litematic');
+    expect(out.bytes).toBe(envelope.data);
+    expect(serializeOutput(envelope, undefined, 'x').format).toBe('litematic');
+  });
+
+  it('refuses to write an export envelope under a different format', () => {
+    expect(() => serializeOutput(envelope, 'schem', 'x')).toThrow(/already encoded as \.litematic/);
+  });
+
+  it('refuses to write text or JSON values as a binary format', () => {
+    expect(() => serializeOutput('hello', 'schem', 'x')).toThrow(/Cannot write text output/);
+    expect(() => serializeOutput({ a: 1 }, 'png', 'x')).toThrow(/Cannot write JSON value output/);
+    expect(new TextDecoder().decode(serializeOutput({ a: 1 }, 'json', 'x').bytes)).toContain('"a": 1');
+  });
+
+  it('encodes an RGBA image asset as PNG rather than raw pixels', () => {
+    const image = { format: 'rgba', width: 1, height: 1, data: new Uint8Array([255, 0, 0, 255]) };
+    const out = serializeOutput(image, undefined, 'pixel');
+    expect(out.filename).toBe('pixel.png');
+    expect([...out.bytes.slice(0, 4)]).toEqual([0x89, 0x50, 0x4e, 0x47]);
+  });
+});
+
+describe('writeFlowOutputs', () => {
+  it('keeps flow-supplied filenames inside --out-dir', () => {
+    const base = mkdtempSync(join(tmpdir(), 'flow-outdir-'));
+    try {
+      const outDir = join(base, 'a', 'out');
+      const written = writeFlowOutputs(
+        fakeResult({
+          evil: { data: new Uint8Array([9]), format: 'bin', filename: '../escaped.bin' },
+          abs: { data: new Uint8Array([9]), format: 'bin', filename: join(base, 'abs.bin') },
+          dots: { data: new Uint8Array([9]), format: 'bin', filename: '..' },
+        }),
+        { outDir },
+      );
+      expect(existsSync(join(base, 'a', 'escaped.bin'))).toBe(false);
+      expect(existsSync(join(base, 'abs.bin'))).toBe(false);
+      expect(readdirSync(outDir).sort()).toEqual(['abs.bin', 'dots', 'escaped.bin']);
+      for (const w of written) expect(w.path.startsWith(outDir)).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('does not let two outputs with the same filename overwrite each other', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-outdir-'));
+    try {
+      writeFlowOutputs(
+        fakeResult({
+          a: { data: new Uint8Array([1]), format: 'bin', filename: 'same.bin' },
+          b: { data: new Uint8Array([2]), format: 'bin', filename: 'Same.bin' },
+        }),
+        { outDir: dir },
+      );
+      expect(readdirSync(dir).sort()).toEqual(['Same-2.bin', 'same.bin']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires an explicit key to write one of several outputs', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-out-'));
+    try {
+      const result = fakeResult({ first: 'one', second: 'two' });
+      const out = join(dir, 'x.txt');
+      expect(() => writeFlowOutputs(result, { out })).toThrow(/2 outputs \(first, second\)/);
+      expect(() => writeFlowOutputs(result, { out, outputKey: 'third' })).toThrow(/Unknown output "third"/);
+      writeFlowOutputs(result, { out, outputKey: 'second' });
+      expect(readFileSync(out, 'utf8')).toBe('two');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('inputs and Nucleation loading', () => {
+  it('rejects an input override that matches no flow input', async () => {
+    await expect(runFlow(makeTowerFlow(), { inputs: { heigth: 7 } })).rejects.toThrow(
+      /Unknown input "heigth"\. Available inputs: height, block/,
+    );
+  });
+
+  it('accepts overrides by input node id', async () => {
+    const res = await runFlow(makeTowerFlow(), { inputs: { in_h: 2 } });
+    expect(serializeOutput(res.primaryOutput, 'schem', 't').bytes.byteLength).toBeGreaterThan(20);
+    await expect(runFlow(makeTowerFlow(), { inputs: { nope: 1 }, strictInputs: false })).resolves.toBeDefined();
+  });
+
+  it('fails when a named Nucleation module path does not exist', async () => {
+    await expect(ensureNucleationLoaded('/nonexistent/nucleation/index.mjs')).rejects.toThrow(
+      /Nucleation module not found at \/nonexistent\/nucleation\/index\.mjs/,
+    );
+    await expect(
+      runFlowFile(makeTowerFlow(), { nucleationPath: '/nonexistent/nucleation/index.mjs' }),
+    ).rejects.toThrow(/Nucleation module not found/);
+  });
+});
+
+describe('flow-cli.mjs input handling', () => {
+  it('keeps a numeric-looking value as text for a text input', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-cli-kind-'));
+    try {
+      const flowPath = join(dir, 'kind.json');
+      writeFileSync(flowPath, JSON.stringify(makeKindFlow()));
+      const raw = execFileSync(process.execPath, [cliBundle, flowPath, '-i', 'tag=123', '--json'], {
+        cwd: dir,
+        encoding: 'utf8',
+      });
+      expect(JSON.parse(raw).outputs.kind).toBe('string');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('exits non-zero on a mistyped input name or a non-numeric number', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-cli-typo-'));
+    try {
+      const flowPath = join(dir, 'tower.flow');
+      writeFileSync(flowPath, packFlowBundle(makeTowerFlow() as any));
+      const typo = spawnSync(process.execPath, [cliBundle, flowPath, '-i', 'heigth=5'], { cwd: dir, encoding: 'utf8' });
+      expect(typo.status).toBe(1);
+      expect(typo.stderr).toContain('Unknown input "heigth"');
+      const nan = spawnSync(process.execPath, [cliBundle, flowPath, '-i', 'height=tall'], { cwd: dir, encoding: 'utf8' });
+      expect(nan.status).toBe(1);
+      expect(nan.stderr).toContain('expects a number');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

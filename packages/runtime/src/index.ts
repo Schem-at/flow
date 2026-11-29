@@ -93,6 +93,8 @@ export interface FlowInspection {
 export interface RunFlowOptions {
   /** Input overrides keyed by input node name, label, or id. */
   inputs?: Record<string, unknown>;
+  /** Reject override keys that match no flow input (default true). */
+  strictInputs?: boolean;
   /** Execution timeout in milliseconds (default 30_000). */
   timeout?: number;
   /** Optional abort signal. */
@@ -137,6 +139,7 @@ export interface FlowRunResult {
 }
 
 const SCHEMATIC_FORMATS = new Set<string>(['schem', 'litematic', 'mcstructure', 'snapshot']);
+const TEXT_FORMATS = new Set<string>(['txt', 'mcfunction', 'json']);
 
 /** Returns true if `bytes` starts with the PKZIP local file header (`PK\x03\x04`). */
 export function isFlowZipBytes(bytes: Uint8Array): boolean {
@@ -212,7 +215,7 @@ export function inspectFlow(source: FlowLike | string | Uint8Array): FlowInspect
 
   for (const node of flow.nodes) {
     nodeTypes[node.type] = (nodeTypes[node.type] ?? 0) + 1;
-    if (node.type === 'output' || node.type === 'file_output' || node.type === 'schematic_output') {
+    if (node.type === 'output') {
       outputs.push({
         id: node.id,
         name: String(node.data?.label || node.data?.name || node.id),
@@ -266,6 +269,8 @@ function isSchematicFilename(filename?: string): boolean {
   return dot >= 0 && SCHEMATIC_EXTENSIONS.has(filename.slice(dot).toLowerCase());
 }
 
+// Only 'litematic' needs its own label: core loads every other schematic
+// format through `Schematic.fromData`, which sniffs the bytes itself.
 function detectSchematicFormatFromFilename(filename?: string): 'schem' | 'litematic' {
   if (filename && filename.toLowerCase().endsWith('.litematic')) return 'litematic';
   return 'schem';
@@ -303,13 +308,18 @@ export async function runFlow(
 ): Promise<FlowRunResult> {
   const t0 = performance.now();
 
+  // Pure-JS flows can run without Nucleation, so a failed load is only
+  // reported if the run itself then fails.
+  let nucleationLoadError: unknown;
   if (options.nucleation) {
-    setNucleationModule(options.nucleation as any);
+    if (options.nucleation !== loadedNucleationModule()) {
+      setNucleationModule(options.nucleation as any);
+    }
   } else if (!loadedNucleationModule()) {
     try {
       await initializeSchematicProvider();
-    } catch {
-      // Pure-JS flows without Nucleation ops can still run.
+    } catch (err) {
+      nucleationLoadError = err;
     }
   }
 
@@ -323,10 +333,26 @@ export async function runFlow(
   const inputContract = getToolInputContract(flow as any).fields;
   const byName = new Map(inputContract.map((f) => [f.name, f]));
   const byId = new Map(inputContract.map((f) => [f.node.id, f]));
+  // A label only identifies an input when exactly one input carries it.
+  const byLabel = new Map<string, (typeof inputContract)[number] | null>();
+  for (const f of inputContract) {
+    for (const label of new Set([f.node.data?.label, f.presentation?.label])) {
+      if (typeof label !== 'string' || !label) continue;
+      byLabel.set(label, byLabel.has(label) ? null : f);
+    }
+  }
 
   if (options.inputs) {
     for (const [key, rawVal] of Object.entries(options.inputs)) {
-      const field = byName.get(key) ?? byId.get(key);
+      const field = byName.get(key) ?? byId.get(key) ?? byLabel.get(key) ?? undefined;
+      if (
+        !field &&
+        (options.strictInputs ?? true) &&
+        !Object.prototype.hasOwnProperty.call(compiled.inputs, key)
+      ) {
+        const known = [...byName.keys()].join(', ') || '(none)';
+        throw new Error(`Unknown input "${key}". Available inputs: ${known}`);
+      }
       const targetKey = field ? field.name : key;
       mergedInputs[targetKey] = normalizeOverrideValue(rawVal, field?.type?.kind);
     }
@@ -350,11 +376,21 @@ export async function runFlow(
     ...(options.providers ?? {}),
   };
 
-  const rawResult = await executeInPsychoscript(compiledBlock.functionCode, mergedInputs, providers, {
-    timeout: options.timeout ?? 30_000,
-    signal: options.signal,
-    useNodeCache: options.useNodeCache ?? true,
-  });
+  let rawResult: unknown;
+  try {
+    rawResult = await executeInPsychoscript(compiledBlock.functionCode, mergedInputs, providers, {
+      timeout: options.timeout ?? 30_000,
+      signal: options.signal,
+      useNodeCache: options.useNodeCache ?? true,
+    });
+  } catch (err) {
+    if (nucleationLoadError === undefined) throw err;
+    const describe = (e: unknown) => (e instanceof Error ? e.message : String(e));
+    throw new Error(
+      `${describe(err)}\nNote: the Nucleation WASM module failed to load (${describe(nucleationLoadError)}), so flows that use schematics cannot run.`,
+      { cause: err },
+    );
+  }
   const tRun = performance.now();
 
   let outputs: Record<string, unknown>;
@@ -408,13 +444,13 @@ function isExportEnvelope(
 }
 
 function isRgbaImage(value: unknown): value is { width: number; height: number; data: Uint8Array | Uint8ClampedArray } {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as { width?: unknown; height?: unknown; data?: unknown };
   return (
-    Boolean(value) &&
-    typeof value === 'object' &&
-    typeof (value as { width?: unknown }).width === 'number' &&
-    typeof (value as { height?: unknown }).height === 'number' &&
-    ((value as { data?: unknown }).data instanceof Uint8Array ||
-      (value as { data?: unknown }).data instanceof Uint8ClampedArray)
+    typeof v.width === 'number' &&
+    typeof v.height === 'number' &&
+    (v.data instanceof Uint8Array || v.data instanceof Uint8ClampedArray) &&
+    v.data.byteLength === v.width * v.height * 4
   );
 }
 
@@ -462,36 +498,51 @@ export function serializeOutput(
   baseName = 'output',
 ): SerializedOutput {
   const safeBase = baseName.replace(/\.[^.]+$/, '') || 'output';
-
-  // Already encoded by an `export` node
-  if (isExportEnvelope(value) && (!format || format === value.format)) {
-    const fmt = value.format || format || 'bin';
-    const filename = value.filename || `${safeBase}.${fmt}`;
-    return { bytes: value.data, filename, format: fmt, mimeType: mimeForFormat(fmt) };
-  }
+  // A requested format the value cannot be encoded as is an error: writing
+  // some other encoding under that name produces a corrupt file.
+  const reject = (what: string, supported: string): never => {
+    throw new Error(`Cannot write ${what} output "${safeBase}" as .${format} (supported: ${supported})`);
+  };
 
   // Native Schematic (or SchematicWrapper)
   if (isNativeSchematicLike(value)) {
+    if (format && !SCHEMATIC_FORMATS.has(format)) reject('schematic', [...SCHEMATIC_FORMATS].join(', '));
     const raw = (value as { native?: unknown }).native ?? value;
-    const fmt = (format && SCHEMATIC_FORMATS.has(format) ? format : 'schem') as SchematicExportFormat;
+    const fmt = (format ?? 'schem') as SchematicExportFormat;
     const bytes = exportSchematicBytes(raw, fmt);
     return { bytes, filename: `${safeBase}.${fmt}`, format: fmt, mimeType: mimeForFormat(fmt) };
   }
 
   // Native Grid2D
   if (isGrid2DLike(value)) {
+    if (format && format !== 'ngrd' && format !== 'bin') reject('grid', 'ngrd');
     const bytes = encodeGridBytes(value as any);
     return { bytes, filename: `${safeBase}.ngrd`, format: 'ngrd', mimeType: 'application/octet-stream' };
   }
 
-  // RGBA image object
+  // RGBA image object. Checked before the export envelope because image
+  // assets carry `format: 'rgba'` and would otherwise be written as raw pixels.
   if (isRgbaImage(value)) {
+    if (format && format !== 'png') reject('image', 'png');
     const rgba =
       value.data instanceof Uint8Array
         ? value.data
         : new Uint8Array(value.data.buffer, value.data.byteOffset, value.data.byteLength);
     const bytes = encodePng(value.width, value.height, rgba);
     return { bytes, filename: `${safeBase}.png`, format: 'png', mimeType: 'image/png' };
+  }
+
+  // Already encoded by an `export` node
+  if (isExportEnvelope(value)) {
+    if (format && value.format && format !== value.format) {
+      throw new Error(
+        `Output "${safeBase}" is already encoded as .${value.format} and cannot be written as .${format}; ` +
+          `write it as .${value.format} or change the export node's format`,
+      );
+    }
+    const fmt = value.format || format || 'bin';
+    const filename = value.filename || `${safeBase}.${fmt}`;
+    return { bytes: value.data, filename, format: fmt, mimeType: mimeForFormat(fmt) };
   }
 
   // Raw bytes
@@ -513,7 +564,8 @@ export function serializeOutput(
 
   // String
   if (typeof value === 'string') {
-    const fmt = format === 'mcfunction' ? 'mcfunction' : format || 'txt';
+    if (format && !TEXT_FORMATS.has(format)) reject('text', [...TEXT_FORMATS].join(', '));
+    const fmt = format || 'txt';
     return {
       bytes: new TextEncoder().encode(value),
       filename: `${safeBase}.${fmt}`,
@@ -523,6 +575,7 @@ export function serializeOutput(
   }
 
   // Fallback JSON
+  if (format && format !== 'json' && format !== 'txt') reject('JSON value', 'json, txt');
   const fmt = format || 'json';
   const jsonText = JSON.stringify(value, (_k, v) => (v instanceof Uint8Array ? `<Uint8Array ${v.byteLength}B>` : v), 2);
   return {
