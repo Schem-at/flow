@@ -3,7 +3,9 @@
  * the compiled `generate()` result (label, de-duplicated with _2, _3 …; only
  * output nodes with an incoming edge count).
  */
-const OUTPUT_TYPES = new Set(['output', 'file_output', 'schematic_output']);
+import { migrateLegacyNodeTypes } from '../compile/migrate.js';
+
+const OUTPUT_TYPES = new Set(['output']);
 
 export type ToolOutputKind = 'schematic' | 'image' | 'text' | 'json';
 
@@ -19,6 +21,7 @@ export interface ToolOutputPort {
 export function toolOutputPorts(graph: { nodes?: any[]; edges?: any[] }): ToolOutputPort[] {
   const used = new Set<string>();
   const ports: ToolOutputPort[] = [];
+  graph = migrateLegacyNodeTypes({ nodes: graph.nodes ?? [], edges: graph.edges ?? [] });
   for (const node of graph.nodes ?? []) {
     if (!OUTPUT_TYPES.has(node.type)) continue;
     if (!(graph.edges ?? []).some((e: any) => e.target === node.id)) continue;
@@ -26,7 +29,7 @@ export function toolOutputPorts(graph: { nodes?: any[]; edges?: any[] }): ToolOu
     let name = base, i = 2;
     while (used.has(name)) name = `${base}_${i++}`;
     used.add(name);
-    const dataType = node.data?.fieldType?.kind ?? node.data?.dataType ?? (node.type === 'schematic_output' ? 'schematic' : node.type === 'file_output' ? 'file' : undefined);
+    const dataType = node.data?.fieldType?.kind ?? node.data?.dataType;
     ports.push({ name, nodeId: node.id, dataType, ...(node.data?.format ? { format: String(node.data.format) } : {}) });
   }
   return ports;

@@ -30,6 +30,108 @@ const LEGACY_INPUT_MAP: Record<string, { dataType: string; widgetType: string; f
   },
 };
 
+/**
+ * Node types that no longer exist in the editor or compiler. This module is
+ * the only place that knows them: every entry point that accepts a stored flow
+ * runs `migrateLegacyNodeTypes` first, so nothing downstream sees these names.
+ */
+export const LEGACY_NODE_TYPES: ReadonlySet<string> = new Set([
+  ...Object.keys(LEGACY_INPUT_MAP),
+  'file_output',
+  'schematic_output',
+  'schematic_viewer',
+]);
+
+const SUBGRAPH_KEYS = ['subgraph', 'thenSubgraph', 'elseSubgraph', 'flowDefinition'];
+
+type AnyNode = FlowLike['nodes'][number];
+
+function migrateLegacyNode(node: AnyNode): AnyNode {
+  if (!LEGACY_NODE_TYPES.has(node.type)) return node;
+  const data = { ...(node.data ?? {}) } as Record<string, unknown>;
+
+  const legacyIn = LEGACY_INPUT_MAP[node.type];
+  if (legacyIn) {
+    const migratedData: Record<string, unknown> = {
+      ...data,
+      dataType: data.dataType ?? legacyIn.dataType,
+      widgetType: data.widgetType ?? legacyIn.widgetType,
+    };
+    if (!migratedData.fieldType && legacyIn.fieldType) {
+      migratedData.fieldType = { ...legacyIn.fieldType };
+    }
+    return { ...node, type: 'input', data: migratedData } as AnyNode;
+  }
+  if (node.type === 'schematic_output') {
+    return {
+      ...node,
+      type: 'output',
+      data: { ...data, dataType: data.dataType ?? 'schematic', fieldType: data.fieldType ?? { kind: 'schematic' } },
+    } as AnyNode;
+  }
+  if (node.type === 'file_output') {
+    return { ...node, type: 'output', data: { ...data, dataType: data.dataType ?? 'file' } } as AnyNode;
+  }
+  // schematic_viewer
+  return { ...node, type: 'preview', data: { ...data, mode: 'expanded' } } as AnyNode;
+}
+
+function migrateLegacyGraph(g: FlowLike): FlowLike {
+  let changed = false;
+  // The canonical nodes use fixed handle ids ('output' / 'input'); the legacy
+  // components used other ids or none, so edges are re-pointed with the node.
+  const sourceFix = new Set<string>();
+  const targetFix = new Set<string>();
+
+  const nodes = g.nodes.map((node) => {
+    let next = migrateLegacyNode(node);
+    if (next !== node) {
+      changed = true;
+      if (next.type === 'input' || next.type === 'preview') sourceFix.add(next.id);
+      if (next.type === 'output' || next.type === 'preview') targetFix.add(next.id);
+    }
+    const data = next.data as Record<string, unknown> | undefined;
+    let subData: Record<string, unknown> | undefined;
+    for (const key of SUBGRAPH_KEYS) {
+      const sub = data?.[key] as FlowLike | undefined;
+      if (sub && Array.isArray(sub.nodes)) {
+        const migrated = migrateLegacyGraph(sub);
+        if (migrated !== sub) (subData ??= { ...data })[key] = migrated;
+      }
+    }
+    if (subData) {
+      changed = true;
+      next = { ...next, data: subData } as AnyNode;
+    }
+    return next;
+  });
+  if (!changed) return g;
+
+  const edges = (g.edges ?? []).map((edge) => {
+    const fixSource = sourceFix.has(edge.source) && edge.sourceHandle !== 'output';
+    const fixTarget = targetFix.has(edge.target) && edge.targetHandle !== 'input';
+    if (!fixSource && !fixTarget) return edge;
+    return {
+      ...edge,
+      ...(fixSource ? { sourceHandle: 'output' } : {}),
+      ...(fixTarget ? { targetHandle: 'input' } : {}),
+    };
+  });
+  return { ...g, nodes, edges };
+}
+
+/**
+ * Rewrite the removed legacy node types to their current equivalents
+ * (`*_input` / `schematic_input` -> `input`, `file_output` /
+ * `schematic_output` -> `output`, `schematic_viewer` -> `preview`),
+ * including inside nested subgraphs. Pure and idempotent; returns the same
+ * object when the flow has no legacy nodes.
+ */
+export function migrateLegacyNodeTypes<T extends FlowLike>(flow: T): T {
+  if (!flow || !Array.isArray(flow.nodes)) return flow;
+  return migrateLegacyGraph(flow) as T;
+}
+
 const SUBFLOW_INPUT_TYPES = new Set([
   'input',
   'static_input',
@@ -141,57 +243,11 @@ export function migrateFlowToV2<T extends FlowLike>(flow: T, options: MigrateOpt
   const compressRgba = options.compressRgbaAssets !== false;
   const unifyPreview = options.unifyPreviewNodes === true;
 
-  const lowered = lowerSubflowNodes(flow);
+  const lowered = migrateLegacyNodeTypes(lowerSubflowNodes(flow));
 
   const migrateGraph = (g: FlowLike): FlowLike => {
     const nodes = g.nodes.map((node) => {
       const data = { ...(node.data ?? {}) } as Record<string, unknown>;
-
-      // Legacy input node types -> canonical `input`
-      const legacyIn = LEGACY_INPUT_MAP[node.type];
-      if (legacyIn) {
-        const migratedData: Record<string, unknown> = {
-          ...data,
-          dataType: data.dataType ?? legacyIn.dataType,
-          widgetType: data.widgetType ?? legacyIn.widgetType,
-        };
-        if (!migratedData.fieldType && legacyIn.fieldType) {
-          migratedData.fieldType = { ...legacyIn.fieldType };
-        }
-        return { ...node, type: 'input', data: migratedData };
-      }
-
-      // Legacy output node types -> canonical `output`
-      if (node.type === 'schematic_output') {
-        return {
-          ...node,
-          type: 'output',
-          data: {
-            ...data,
-            dataType: data.dataType ?? 'schematic',
-            fieldType: data.fieldType ?? { kind: 'schematic' },
-          },
-        };
-      }
-      if (node.type === 'file_output') {
-        return {
-          ...node,
-          type: 'output',
-          data: {
-            ...data,
-            dataType: data.dataType ?? 'file',
-          },
-        };
-      }
-
-      // Legacy schematic_viewer -> canonical `preview`
-      if (node.type === 'schematic_viewer') {
-        return {
-          ...node,
-          type: 'preview',
-          data: { ...data, mode: 'expanded' },
-        };
-      }
 
       if (unifyPreview && (node.type === 'viewer' || node.type === 'inspect')) {
         return {

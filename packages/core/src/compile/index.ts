@@ -56,6 +56,8 @@ export {
 
 export {
   migrateFlowToV2,
+  migrateLegacyNodeTypes,
+  LEGACY_NODE_TYPES,
   lowerSubflowNodes,
   type MigrateOptions,
 } from './migrate.js';

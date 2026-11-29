@@ -15,6 +15,7 @@ import {
   type RunRecord,
 } from '../db/index.js';
 import type { FlowData } from '@flow/core';
+import { migrateLegacyNodeTypes } from '@flow/core';
 import { getFoldedFlow } from './flowFolding.js';
 import type {
   Run,
@@ -286,6 +287,7 @@ export class ExecutionService {
       flowApiId?: string;
     } = {}
   ): Promise<Run> {
+    flow = migrateLegacyNodeTypes(flow);
     // Create or use existing run
     const runId = options.runId || await this.createRun(flow.id, inputs, {
       flowApiId: options.flowApiId,
@@ -318,7 +320,7 @@ export class ExecutionService {
         flow.nodes
           .filter(
             (n) =>
-              ['input', 'static_input', 'number_input', 'text_input', 'boolean_input', 'select_input'].includes(n.type) &&
+              n.type === 'input' &&
               n.data.config?.isConstant
           )
           .map((n) => n.data.label || n.id)
@@ -520,6 +522,7 @@ export class ExecutionService {
       flowApiId?: string;
     } = {}
   ): Promise<{ runId: string; statusUrl: string; resultUrl: string }> {
+    flow = migrateLegacyNodeTypes(flow);
     // Create the run
     const runId = await this.createRun(flow.id, inputs, {
       flowApiId: options.flowApiId,
@@ -585,7 +588,7 @@ export class ExecutionService {
   private mapInputsToFlow(flow: FlowData, inputs: Record<string, unknown>): FlowData {
     const mappedNodes = flow.nodes.map(node => {
       // Check if this is an input node
-      if (!['input', 'static_input', 'number_input', 'text_input', 'boolean_input', 'select_input'].includes(node.type)) {
+      if (node.type !== 'input') {
         return node;
       }
 

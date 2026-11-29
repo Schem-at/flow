@@ -139,24 +139,14 @@ export type NodeType =
   | 'code'              // Script execution
   | 'script'            // Canonical alias for code
   | 'file_input'        // Load any supported file type
-  | 'file_output'       // Export any supported file type
   | 'output'            // Generic output (subflow return value)
   | 'export'            // Explicit format converter + multi-file .zip archive
   | 'viewer'            // Preview any data type
   | 'preview'           // Unified compact/expanded live preview node
   | 'subflow'           // Embedded flow (auto-lowered to group at compile)
   // Primitive inputs
-  | 'static_input'      // Static value input
-  | 'number_input'      // Number slider/input
-  | 'text_input'        // Text field
-  | 'boolean_input'     // Toggle switch
-  | 'select_input'      // Dropdown selection
   | 'input'             // Generic input (with dataType)
   | 'asset'             // Bundled binary asset (base64 in node data)
-  // Legacy schematic nodes (deprecated - use file_input/file_output)
-  | 'schematic_input'   // @deprecated - Load schematic file
-  | 'schematic_output'  // @deprecated - Export schematic file
-  | 'schematic_viewer'  // @deprecated - 3D preview of schematic
   | 'comment'           // Non-functional comment node
   // Meta / visual-tidiness nodes
   | 'frame'             // Decorative backdrop rectangle
@@ -614,10 +604,7 @@ export const IODefinitionSchema = z.object({
 export const NodeDataSchema = z.object({
   id: z.string(),
   type: z.enum([
-    'code', 'file_input', 'file_output', 'viewer', 'input',
-    'schematic_input', 'schematic_output', 'schematic_viewer',
-    'static_input', 'number_input', 'text_input', 'boolean_input',
-    'select_input', 'comment'
+    'code', 'script', 'file_input', 'output', 'export', 'viewer', 'preview', 'subflow', 'input', 'asset', 'comment', 'frame', 'reroute', 'constant', 'inspect', 'bundle', 'unbundle', 'form', 'group', 'switch', 'branch', 'map', 'repeat',
   ]),
   position: PositionSchema,
   data: z.object({
@@ -660,15 +647,11 @@ export function isCodeNode(node: NodeData): boolean {
 }
 
 export function isInputNode(node: NodeData): boolean {
-  return node.type.endsWith('_input') || node.type === 'input' || node.type === 'file_input';
-}
-
-export function isSchematicNode(node: NodeData): boolean {
-  return node.type.startsWith('schematic_');
+  return node.type === 'input' || node.type === 'file_input';
 }
 
 export function isFileNode(node: NodeData): boolean {
-  return node.type === 'file_input' || node.type === 'file_output';
+  return node.type === 'file_input';
 }
 
 export function isSubflowNode(node: NodeData): boolean {
@@ -717,13 +700,12 @@ export interface ExtractedSubflowConfig {
  */
 export function extractSubflowConfig(flow: FlowData): ExtractedSubflowConfig {
   const inputNodes = flow.nodes.filter(n => 
-    n.type?.endsWith('_input') || n.type === 'input' || n.type === 'file_input'
+    n.type === 'input' || n.type === 'file_input'
   );
   
-  // Look for output nodes, viewer nodes with passthrough, OR file_output nodes (legacy)
+  // Look for output nodes or viewer nodes with passthrough
   const outputNodes = flow.nodes.filter(n => {
     if (n.type === 'output') return true;
-    if (n.type === 'file_output') return true;
     if (n.type === 'viewer') {
       // Check multiple possible locations for passthrough flag
       const nodeData = n.data as any;
@@ -790,11 +772,7 @@ function inferPortType(node: NodeData): string {
   if (nodeData?.config?.dataType) return nodeData.config.dataType;
   
   switch (node.type) {
-    case 'number_input': return 'number';
-    case 'text_input': return 'string';
-    case 'boolean_input': return 'boolean';
     case 'file_input': return 'file';
-    case 'file_output': return 'file';
     case 'input': return (nodeData?.config?.dataType as string) || (nodeData?.dataType as string) || 'any';
     case 'viewer': return 'any';
     default: return 'any';

@@ -27,6 +27,7 @@ import type {
   GroupEdge,
 } from '@flow/core';
 import {
+  migrateLegacyNodeTypes,
   extractSubflowConfig,
   inputFieldType,
   isTypeCompatible,
@@ -585,7 +586,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   updateNodeData: (nodeId, data) => {
     const state = get();
     const node = state.nodes.find(n => n.id === nodeId);
-    const isInputNode = node?.type === 'input' || node?.type?.includes('_input');
+    const isInputNode = node?.type === 'input' || node?.type === 'file_input';
     // Constant nodes are value producers too — the compiler bakes their `value`
     // as a literal, so a value change must re-run the flow in live mode exactly
     // like an input node (otherwise tweaking a constant does nothing live).
@@ -1002,8 +1003,11 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   // Flow operations
   loadFlow: (flow) => {
+    // Old saved flows may still use removed node types; rewrite them once here
+    // so the canvas only ever holds current nodes.
+    flow = migrateLegacyNodeTypes(flow);
     const nodeTypes = new Map(flow.nodes.map(node => [node.id, node.type]));
-    const inputTypes = new Set(['input', 'file_input', 'number_input', 'text_input', 'boolean_input', 'select_input']);
+    const inputTypes = new Set(['input', 'file_input']);
     const newCache: Record<string, NodeExecutionCache> = {};
     for (const node of flow.nodes) {
       newCache[node.id] = { status: 'idle' };
@@ -1025,7 +1029,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         source: edge.source,
         target: edge.target,
         sourceHandle: inputTypes.has(nodeTypes.get(edge.source) ?? '') ? 'output' : edge.sourceHandle,
-        targetHandle: ['output', 'file_output'].includes(nodeTypes.get(edge.target) ?? '') ? 'input' : edge.targetHandle,
+        targetHandle: nodeTypes.get(edge.target) === 'output' ? 'input' : edge.targetHandle,
       })),
       nodeCache: newCache,
       executionLogs: [],

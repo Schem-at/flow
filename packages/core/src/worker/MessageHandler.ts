@@ -607,7 +607,7 @@ export class MessageHandler {
 
       // Initialize input nodes with their values
       for (const node of nodes) {
-        if (node.type?.includes('input') && !node.type?.includes('schematic')) {
+        if (node.type === 'input' || node.type === 'file_input') {
           const externalValue = processedInputs[node.id];
           if (externalValue !== undefined) {
             nodeOutputs.set(node.id, { default: externalValue });

@@ -18,7 +18,7 @@ import { inputFieldType } from '../tools/fields.js';
 
 import { stripTypes, positionalInputNames, isSimpleScriptSource, extractScriptContract } from './index.js';
 import { expandFormNodes } from './form.js';
-import { lowerSubflowNodes } from './migrate.js';
+import { lowerSubflowNodes, migrateLegacyNodeTypes } from './migrate.js';
 import { contractToTypeScript } from './codegen.js';
 import type { BlockContract, FlowType } from '../types/flow-type.js';
 import { defaultValueForType } from '../types/flow-type.js';
@@ -94,16 +94,8 @@ function inputNodeFlowType(node: FlowNodeLike): FlowType {
   return inputFieldType(node);
 }
 
-const INPUT_TYPES = new Set([
-  'input',
-  'static_input',
-  'file_input',
-  'number_input',
-  'text_input',
-  'boolean_input',
-  'select_input',
-]);
-const OUTPUT_TYPES = new Set(['output', 'file_output', 'schematic_output']);
+const INPUT_TYPES = new Set(['input', 'file_input']);
+const OUTPUT_TYPES = new Set(['output']);
 
 /**
  * Node types that are transparent in the data graph: an edge passing through
@@ -189,7 +181,7 @@ function hashString(text: string): string {
 }
 
 function hashFlowInternal(flow: FlowLike, ignoreInputValues: boolean): string {
-  flow = lowerSubflowNodes(expandFormNodes(flow));
+  flow = lowerSubflowNodes(expandFormNodes(migrateLegacyNodeTypes(flow)));
   const relevant = {
     nodes: [...flow.nodes]
       .map((n) => ({
@@ -365,7 +357,7 @@ export interface TracedResult {
 }
 
 export function compileFlow(flow: FlowLike, options?: CompileFlowOptions): CompiledFlow {
-  flow = lowerSubflowNodes(expandFormNodes(flow));
+  flow = lowerSubflowNodes(expandFormNodes(migrateLegacyNodeTypes(flow)));
   return compileGraph(flow, { trace: options?.trace, memo: options?.memo });
 }
 

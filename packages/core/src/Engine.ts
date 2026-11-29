@@ -16,6 +16,7 @@ import type {
 } from './types/index.js';
 import { defaultInputsForContract } from './types/index.js';
 import { assetNodeValue, isAssetNodeData } from './utils/assets.js';
+import { migrateLegacyNodeTypes } from './compile/migrate.js';
 import { SynthaseService, type ContextProviders, type SynthaseOptions } from './services/SynthaseService.js';
 
 export interface EngineOptions {
@@ -136,6 +137,7 @@ export class PolymeraseEngine {
    */
   async executeFlow(flow: FlowData): Promise<FlowExecutionState> {
     this.cancelled = false;
+    flow = migrateLegacyNodeTypes(flow);
     
     // Initialize execution state
     const executionState: FlowExecutionState = {
@@ -190,7 +192,7 @@ export class PolymeraseEngine {
 
       // Collect final outputs only from explicit output nodes (not viewers or other terminal nodes)
       const outputNodes = flow.nodes.filter(n => 
-        n.type === 'output' || n.type === 'file_output' || n.type === 'schematic_output'
+        n.type === 'output'
       );
 
       const finalOutput: Record<string, unknown> = {};
@@ -286,25 +288,12 @@ export class PolymeraseEngine {
           break;
         }
 
-        case 'input':
-        case 'static_input':
-        case 'number_input':
-        case 'text_input':
-        case 'boolean_input': {
+        case 'input': {
           // Input nodes just pass through their value
           // Use 'output' as handle name to match the UI edge connections
           result = {
             success: true,
             result: { output: node.data.value, default: node.data.value },
-          };
-          break;
-        }
-
-        case 'schematic_input': {
-          // Schematic input nodes provide schematic data
-          result = {
-            success: true,
-            result: { schematic: node.data.value, output: node.data.value },
           };
           break;
         }
@@ -368,30 +357,6 @@ export class PolymeraseEngine {
           result = {
             success: true,
             result: inputValue !== null ? { default: inputValue } : {},
-          };
-          break;
-        }
-
-        case 'file_output':
-        case 'schematic_output': {
-          // File/schematic output nodes pass through their input
-          const inputConnections = getNodeInputs(node.id, edges);
-          const inputs: Record<string, unknown> = {};
-
-          for (const [handleId, connection] of inputConnections) {
-            const sourceOutput = nodeOutputs.get(connection.sourceId);
-            if (sourceOutput) {
-              const outputKey = connection.sourceHandle || 'default';
-              inputs[handleId] = sourceOutput[outputKey] ?? sourceOutput;
-            }
-          }
-
-          const outputKey = node.data.label || (node.data as Record<string, unknown>).filename as string || 'output';
-          const inputValue = inputs['default'] ?? inputs['schematic'] ?? inputs[Object.keys(inputs)[0]] ?? null;
-
-          result = {
-            success: true,
-            result: inputValue !== null ? { [outputKey]: inputValue } : {},
           };
           break;
         }

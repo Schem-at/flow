@@ -15,7 +15,7 @@ import { getToolInputContract } from '@flow/core';
  *
  *  2. `outputNodeName` / `collectOutputNames` — mirror compileFlow's output-node
  *     naming (`label || 'output'`, same de-dupe) so `__outputs[name]` can be
- *     mapped back to the right output/file_output node.
+ *     mapped back to the right output node.
  *
  *  3. `traceEntryToCache` — shape a single `__trace` entry's value into the
  *     `{ …, default }` cache record the viewer / inspect / preview readers
@@ -58,13 +58,13 @@ export function collectFlowInputs(nodes: TracePlanNode[]): Record<string, unknow
   return getToolInputContract({ nodes }).defaults;
 }
 
-/** Output / file_output node types whose value comes from `__outputs[name]`. */
+/** Output nodes, whose value comes from `__outputs[name]`. */
 export function isFlowOutputNode(node: TracePlanNode): boolean {
-  return node.type === 'output' || node.type === 'file_output';
+  return node.type === 'output';
 }
 
 /**
- * Map output/file_output node ids to the name compileFlow uses for them in
+ * Map output node ids to the name compileFlow uses for them in
  * `__outputs` (`label || 'output'`, de-duped with `_2`/… in node order). Only
  * nodes that actually emit an output entry are kept (matches compileFlow, which
  * skips output nodes with no incoming edge — but here we keep all, the caller

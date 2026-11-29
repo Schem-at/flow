@@ -5,7 +5,6 @@ import {
   isTabularData,
   isCodeNode,
   isInputNode,
-  isSchematicNode,
   isFileNode,
   isSubflowNode,
   extractSubflowConfig,
@@ -123,18 +122,18 @@ describe('isCodeNode', () => {
 
   it('returns false for non-code nodes', () => {
     expect(isCodeNode(makeNode({ type: 'viewer' }))).toBe(false);
-    expect(isCodeNode(makeNode({ type: 'number_input' }))).toBe(false);
+    expect(isCodeNode(makeNode({ type: 'input' }))).toBe(false);
     expect(isCodeNode(makeNode({ type: 'subflow' }))).toBe(false);
   });
 });
 
 describe('isInputNode', () => {
   it('returns true for input-type nodes', () => {
-    expect(isInputNode(makeNode({ type: 'static_input' }))).toBe(true);
-    expect(isInputNode(makeNode({ type: 'number_input' }))).toBe(true);
-    expect(isInputNode(makeNode({ type: 'text_input' }))).toBe(true);
-    expect(isInputNode(makeNode({ type: 'boolean_input' }))).toBe(true);
-    expect(isInputNode(makeNode({ type: 'select_input' }))).toBe(true);
+    expect(isInputNode(makeNode({ type: 'input' }))).toBe(true);
+    expect(isInputNode(makeNode({ type: 'input' }))).toBe(true);
+    expect(isInputNode(makeNode({ type: 'input' }))).toBe(true);
+    expect(isInputNode(makeNode({ type: 'input' }))).toBe(true);
+    expect(isInputNode(makeNode({ type: 'input' }))).toBe(true);
     expect(isInputNode(makeNode({ type: 'input' }))).toBe(true);
     expect(isInputNode(makeNode({ type: 'file_input' }))).toBe(true);
   });
@@ -146,28 +145,14 @@ describe('isInputNode', () => {
   });
 });
 
-describe('isSchematicNode', () => {
-  it('returns true for schematic-prefixed nodes', () => {
-    expect(isSchematicNode(makeNode({ type: 'schematic_input' }))).toBe(true);
-    expect(isSchematicNode(makeNode({ type: 'schematic_output' }))).toBe(true);
-    expect(isSchematicNode(makeNode({ type: 'schematic_viewer' }))).toBe(true);
-  });
-
-  it('returns false for non-schematic nodes', () => {
-    expect(isSchematicNode(makeNode({ type: 'code' }))).toBe(false);
-    expect(isSchematicNode(makeNode({ type: 'file_input' }))).toBe(false);
-  });
-});
-
 describe('isFileNode', () => {
-  it('returns true for file_input and file_output', () => {
+  it('returns true for file_input', () => {
     expect(isFileNode(makeNode({ type: 'file_input' }))).toBe(true);
-    expect(isFileNode(makeNode({ type: 'file_output' }))).toBe(true);
   });
 
   it('returns false for non-file nodes', () => {
     expect(isFileNode(makeNode({ type: 'code' }))).toBe(false);
-    expect(isFileNode(makeNode({ type: 'schematic_input' }))).toBe(false);
+    expect(isFileNode(makeNode({ type: 'output' }))).toBe(false);
     expect(isFileNode(makeNode({ type: 'viewer' }))).toBe(false);
   });
 });
@@ -197,8 +182,8 @@ describe('extractSubflowConfig', () => {
 
   it('extracts config from a flow with input and output nodes', () => {
     const flow = makeFlow([
-      makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Width', value: 10 } }),
-      makeNode({ id: 'in-2', type: 'text_input', data: { label: 'Name' } }),
+      makeNode({ id: 'in-1', type: 'input', data: { dataType: 'number', label: 'Width', value: 10 } }),
+      makeNode({ id: 'in-2', type: 'input', data: { dataType: 'string', label: 'Name' } }),
       makeNode({ id: 'code-1', type: 'code', data: { label: 'Process' } }),
       makeNode({ id: 'out-1', type: 'output', data: { label: 'Result' } }),
     ]);
@@ -215,9 +200,9 @@ describe('extractSubflowConfig', () => {
 
   it('infers port types from node types', () => {
     const flow = makeFlow([
-      makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Num' } }),
-      makeNode({ id: 'in-2', type: 'text_input', data: { label: 'Text' } }),
-      makeNode({ id: 'in-3', type: 'boolean_input', data: { label: 'Flag' } }),
+      makeNode({ id: 'in-1', type: 'input', data: { dataType: 'number', label: 'Num' } }),
+      makeNode({ id: 'in-2', type: 'input', data: { dataType: 'string', label: 'Text' } }),
+      makeNode({ id: 'in-3', type: 'input', data: { dataType: 'boolean', label: 'Flag' } }),
       makeNode({ id: 'in-4', type: 'file_input', data: { label: 'File' } }),
       makeNode({ id: 'out-1', type: 'output', data: { label: 'Out' } }),
     ]);
@@ -241,7 +226,7 @@ describe('extractSubflowConfig', () => {
 
   it('returns invalid when no output nodes exist', () => {
     const flow = makeFlow([
-      makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Width' } }),
+      makeNode({ id: 'in-1', type: 'input', data: { dataType: 'number', label: 'Width' } }),
       makeNode({ id: 'code-1', type: 'code', data: { label: 'Process' } }),
     ]);
 
@@ -250,20 +235,9 @@ describe('extractSubflowConfig', () => {
     expect(result.error).toContain('output');
   });
 
-  it('recognizes file_output as an output node', () => {
-    const flow = makeFlow([
-      makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Width' } }),
-      makeNode({ id: 'out-1', type: 'file_output', data: { label: 'Export' } }),
-    ]);
-
-    const result = extractSubflowConfig(flow);
-    expect(result.valid).toBe(true);
-    expect(result.config!.outputs).toHaveLength(1);
-  });
-
   it('recognizes viewer with passthrough as an output node', () => {
     const flow = makeFlow([
-      makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Width' } }),
+      makeNode({ id: 'in-1', type: 'input', data: { dataType: 'number', label: 'Width' } }),
       makeNode({ id: 'view-1', type: 'viewer', data: { label: 'Preview', config: { passthrough: true } } }),
     ]);
 
@@ -274,7 +248,7 @@ describe('extractSubflowConfig', () => {
 
   it('does not count viewer without passthrough as output', () => {
     const flow = makeFlow([
-      makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Width' } }),
+      makeNode({ id: 'in-1', type: 'input', data: { dataType: 'number', label: 'Width' } }),
       makeNode({ id: 'view-1', type: 'viewer', data: { label: 'Preview' } }),
     ]);
 
@@ -288,7 +262,7 @@ describe('extractSubflowConfig', () => {
       name: 'Test Flow',
       version: '1.0.0',
       nodes: [
-        makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Width' } }),
+        makeNode({ id: 'in-1', type: 'input', data: { dataType: 'number', label: 'Width' } }),
         makeNode({ id: 'out-1', type: 'output', data: { label: 'Out' } }),
       ],
       edges: [],
@@ -302,7 +276,7 @@ describe('extractSubflowConfig', () => {
 
   it('defaults category to Custom when no tags', () => {
     const flow = makeFlow([
-      makeNode({ id: 'in-1', type: 'number_input', data: { label: 'Width' } }),
+      makeNode({ id: 'in-1', type: 'input', data: { dataType: 'number', label: 'Width' } }),
       makeNode({ id: 'out-1', type: 'output', data: { label: 'Out' } }),
     ]);
 

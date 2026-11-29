@@ -2,7 +2,7 @@
  * Regression: changing a value-producing node in LIVE mode must dispatch the
  * `polymerase:liveExecutionTrigger` event (debounced) so the flow re-runs.
  *
- * The bug: only `input`/`*_input` nodes triggered a live re-run. The showcase
+ * The bug: only `input` nodes triggered a live re-run. The showcase
  * (and most real flows) drive numbers through `constant` nodes, whose value
  * changes silently did nothing in live mode. See updateNodeData / isValueNode.
  */
@@ -44,8 +44,8 @@ describe('updateNodeData → live execution trigger', () => {
     expect(fireCountOnValueChange('i1', 'input')).toBe(1);
   });
 
-  it('fires when a *_input value changes', () => {
-    expect(fireCountOnValueChange('n1', 'number_input')).toBe(1);
+  it('fires when a file_input value changes', () => {
+    expect(fireCountOnValueChange('n1', 'file_input')).toBe(1);
   });
 
   it('fires when a FORM field changes (fields, not value)', () => {

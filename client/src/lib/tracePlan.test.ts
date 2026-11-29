@@ -19,20 +19,18 @@ describe('tracePlan: collectFlowInputs', () => {
     expect(collectFlowInputs(nodes)).toEqual({ x: 1, x_2: 2, c: 9 });
   });
 
-  it('uses fileData for file_input and skips schematic inputs', () => {
+  it('uses fileData for file_input', () => {
     const nodes: TracePlanNode[] = [
       { id: 'f', type: 'file_input', data: { label: 'f', fileData: { bytes: 1 }, value: 'ignored' } },
-      { id: 's', type: 'schematic_input', data: { label: 's', value: 'skip-me' } },
     ];
     const out = collectFlowInputs(nodes);
     expect(out).toEqual({ f: { bytes: 1 } });
-    expect('s' in out).toBe(false);
   });
 
-  it('isFlowInputNode matches input/file_input but not schematic_input', () => {
+  it('isFlowInputNode matches input/file_input only', () => {
     expect(isFlowInputNode({ id: '1', type: 'input', data: {} })).toBe(true);
     expect(isFlowInputNode({ id: '2', type: 'file_input', data: {} })).toBe(true);
-    expect(isFlowInputNode({ id: '3', type: 'schematic_input', data: {} })).toBe(false);
+    expect(isFlowInputNode({ id: '3', type: 'constant', data: {} })).toBe(false);
     expect(isFlowInputNode({ id: '4', type: 'code', data: {} })).toBe(false);
   });
 });
@@ -42,7 +40,7 @@ describe('tracePlan: collectOutputNames', () => {
     const nodes: TracePlanNode[] = [
       { id: 'o1', type: 'output', data: { label: 'routed' } },
       { id: 'o2', type: 'output', data: { label: 'routed' } },
-      { id: 'o3', type: 'file_output', data: {} }, // → 'output'
+      { id: 'o3', type: 'output', data: {} }, // → 'output'
       { id: 'c', type: 'code', data: {} },
     ];
     const names = collectOutputNames(nodes);

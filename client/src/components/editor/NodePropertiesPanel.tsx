@@ -3,7 +3,7 @@
  * Supports unified input node with data type and widget settings
  */
 
-import { Hash, Type, ToggleLeft, FolderOpen, Save, Eye, Info, Lock, Unlock, Sliders, List } from 'lucide-react';
+import { Hash, Type, ToggleLeft, Info, Lock, Unlock, Sliders, List } from 'lucide-react';
 import { useFlowStore, type InputWidgetType } from '../../store/flowStore';
 import type { DataType } from '../nodes/InputNode';
 
@@ -43,13 +43,11 @@ export function NodePropertiesPanel({ nodeId }: NodePropertiesPanelProps) {
   }
 
   // Determine if this is an input node
-  const isInputNode = node.type === 'input' || 
-    node.type?.includes('_input') && !node.type?.includes('schematic');
+  const isInputNode = node.type === 'input' || node.type === 'file_input';
 
   // Determine data type
   const dataType: DataType = node.data.dataType || 
-    (node.type === 'number_input' ? 'number' : 
-     node.type === 'boolean_input' ? 'boolean' : 'string');
+'string';
 
   // Determine widget type
   const widgetType: InputWidgetType = node.data.widgetType || 
@@ -69,28 +67,14 @@ export function NodePropertiesPanel({ nodeId }: NodePropertiesPanelProps) {
         default: return Type;
       }
     }
-    switch (node.type) {
-      case 'schematic_input': return FolderOpen;
-      case 'schematic_output': return Save;
-      case 'schematic_viewer': return Eye;
-      default: return Info;
-    }
+    return Info;
   };
 
   const getNodeColor = () => {
     if (isInputNode) {
       return { bg: 'bg-purple-500/10', border: 'border-purple-500/20', text: 'text-purple-400' };
     }
-    switch (node.type) {
-      case 'schematic_input':
-        return { bg: 'bg-orange-500/10', border: 'border-orange-500/20', text: 'text-orange-400' };
-      case 'schematic_output':
-        return { bg: 'bg-cyan-500/10', border: 'border-cyan-500/20', text: 'text-cyan-400' };
-      case 'schematic_viewer':
-        return { bg: 'bg-pink-500/10', border: 'border-pink-500/20', text: 'text-pink-400' };
-      default:
-        return { bg: 'bg-neutral-500/10', border: 'border-neutral-500/20', text: 'text-neutral-400' };
-    }
+    return { bg: 'bg-neutral-500/10', border: 'border-neutral-500/20', text: 'text-neutral-400' };
   };
 
   const Icon = getNodeIcon();

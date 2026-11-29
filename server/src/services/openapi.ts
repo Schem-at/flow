@@ -4,6 +4,7 @@
  */
 
 import type { FlowData, NodeData, IODefinition, IOPort } from '@flow/core';
+import { migrateLegacyNodeTypes } from '@flow/core';
 import type {
   OpenApiSpec,
   OpenApiSchema,
@@ -40,10 +41,11 @@ interface FlowOutput {
 
 /**
  * Extract inputs from a flow definition
- * Looks at input nodes (number_input, text_input, etc.) that are not marked as constant
+ * Looks at input nodes that are not marked as constant
  */
 export function extractFlowInputs(flow: FlowData): FlowInput[] {
   const inputs: FlowInput[] = [];
+  flow = migrateLegacyNodeTypes(flow);
 
   for (const node of flow.nodes) {
     // Skip nodes that aren't input types
@@ -67,9 +69,10 @@ export function extractFlowInputs(flow: FlowData): FlowInput[] {
  */
 export function extractFlowOutputs(flow: FlowData): FlowOutput[] {
   const outputs: FlowOutput[] = [];
+  flow = migrateLegacyNodeTypes(flow);
 
   for (const node of flow.nodes) {
-    if (node.type === 'output' || node.type === 'schematic_output' || node.type === 'file_output') {
+    if (node.type === 'output') {
       outputs.push({
         name: node.data.label || node.id,
         type: inferOutputType(node),
@@ -106,16 +109,7 @@ export function extractFlowOutputs(flow: FlowData): FlowOutput[] {
  * Check if a node is an input node type
  */
 function isInputNode(node: NodeData): boolean {
-  return [
-    'input',
-    'static_input',
-    'number_input',
-    'text_input',
-    'boolean_input',
-    'select_input',
-    'schematic_input',
-    'file_input',
-  ].includes(node.type);
+  return node.type === 'input' || node.type === 'file_input';
 }
 
 /**
@@ -126,62 +120,26 @@ function extractInputFromNode(node: NodeData): FlowInput | null {
   const label = node.data.label || node.id;
 
   switch (node.type) {
-    case 'number_input':
+    case 'input': {
+      const type = inferInputType(node);
+      const isFile = type === 'file';
+      const defined = <T>(key: string): T | undefined => config[key] as T | undefined;
       return {
         name: label,
-        type: 'number',
-        required: !config.hasOwnProperty('default'),
-        default: node.data.value,
-        description: config.description as string | undefined,
-        min: config.min as number | undefined,
-        max: config.max as number | undefined,
-        step: config.step as number | undefined,
+        type: isFile ? 'string' : type,
+        required: isFile
+          ? true
+          : type === 'boolean'
+            ? false
+            : !config.hasOwnProperty('default') && (type === 'any' ? node.data.value === undefined : true),
+        ...(isFile ? {} : { default: type === 'boolean' ? node.data.value ?? false : node.data.value }),
+        description: (config.description as string | undefined) ?? (isFile ? 'Base64 encoded file data' : undefined),
+        ...(type === 'number' ? { min: defined<number>('min'), max: defined<number>('max'), step: defined<number>('step') } : {}),
+        ...(config.options !== undefined ? { options: config.options as string[] } : {}),
         nodeId: node.id,
       };
+    }
 
-    case 'text_input':
-      return {
-        name: label,
-        type: 'string',
-        required: !config.hasOwnProperty('default'),
-        default: node.data.value,
-        description: config.description as string | undefined,
-        nodeId: node.id,
-      };
-
-    case 'boolean_input':
-      return {
-        name: label,
-        type: 'boolean',
-        required: false,
-        default: node.data.value ?? false,
-        description: config.description as string | undefined,
-        nodeId: node.id,
-      };
-
-    case 'select_input':
-      return {
-        name: label,
-        type: 'string',
-        required: !config.hasOwnProperty('default'),
-        default: node.data.value,
-        description: config.description as string | undefined,
-        options: config.options as string[] | undefined,
-        nodeId: node.id,
-      };
-
-    case 'input':
-    case 'static_input':
-      return {
-        name: label,
-        type: inferInputType(node),
-        required: !config.hasOwnProperty('default') && node.data.value === undefined,
-        default: node.data.value,
-        description: config.description as string | undefined,
-        nodeId: node.id,
-      };
-
-    case 'schematic_input':
     case 'file_input':
       return {
         name: label,
@@ -204,6 +162,8 @@ function inferInputType(node: NodeData): string {
   
   if (config.dataType) return config.dataType as string;
   if (config.inputType) return config.inputType as string;
+  const declared = (node.data as { dataType?: unknown }).dataType;
+  if (typeof declared === 'string') return declared;
   
   const value = node.data.value;
   if (typeof value === 'number') return 'number';
@@ -217,8 +177,8 @@ function inferInputType(node: NodeData): string {
  * Infer output type from node
  */
 function inferOutputType(node: NodeData): string {
-  if (node.type === 'schematic_output') return 'schematic';
-  if (node.type === 'file_output') return 'file';
+  const declared = (node.data as { dataType?: unknown }).dataType;
+  if (declared === 'schematic' || declared === 'file') return declared;
   
   const io = node.data.io;
   if (io?.outputs) {

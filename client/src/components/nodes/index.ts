@@ -6,10 +6,8 @@ import CodeNode from './CodeNode';
 import InputNode from './InputNode';
 import FormNode from './FormNode';
 import OutputNode from './OutputNode';
-import SchematicNode from './SchematicNode';
 import ViewerNode from './ViewerNode';
 import FileInputNode from './FileInputNode';
-import FileOutputNode from './FileOutputNode';
 import SubflowNode from './SubflowNode';
 import AssetNode from './AssetNode';
 import CommentNode from './CommentNode';
@@ -36,7 +34,7 @@ import { withNodeBoundary } from './NodeErrorBoundary';
  * `NodeErrorBoundary.tsx` for the rationale and the fallback/edge tradeoff.
  *
  * `wrap()` applies the boundary so the type registered with React Flow is always
- * the boundaried component, for ALL node types (core, I/O, meta-nodes, legacy).
+ * the boundaried component, for ALL node types (core, I/O, meta-nodes).
  */
 const wrap = withNodeBoundary;
 
@@ -87,20 +85,6 @@ export const nodeTypes = {
   map: wrap(MapNode),             // iterates a body subgraph over a list → list
   repeat: wrap(RepeatNode),       // iterative reduce/loop over a body subgraph
 
-  // Legacy support for specific input types
-  static_input: wrap(InputNode),
-  number_input: wrap(InputNode),
-  text_input: wrap(InputNode),
-  boolean_input: wrap(InputNode),
-  select_input: wrap(InputNode),
-
-  // Legacy nodes (deprecated - use output node)
-  file_output: wrap(FileOutputNode),
-
-  // Legacy schematic nodes (deprecated - use file_input/output/preview)
-  schematic_input: wrap(SchematicNode),
-  schematic_output: wrap(SchematicNode),
-  schematic_viewer: wrap(SchematicNode),
 };
 
-export { CodeNode, InputNode, OutputNode, ExportNode, SchematicNode, ViewerNode, PreviewNode, FileInputNode, FileOutputNode, SubflowNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, BranchNode, MapNode, RepeatNode };
+export { CodeNode, InputNode, OutputNode, ExportNode, ViewerNode, PreviewNode, FileInputNode, SubflowNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, BranchNode, MapNode, RepeatNode };

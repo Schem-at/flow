@@ -49,6 +49,8 @@ export {
   isRepeatNodeData,
   isExportNodeData,
   migrateFlowToV2,
+  migrateLegacyNodeTypes,
+  LEGACY_NODE_TYPES,
   lowerSubflowNodes,
   type CompiledBlock,
   type CompileOptions,

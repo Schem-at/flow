@@ -762,7 +762,7 @@ export function Editor() {
       //    Intermediate nodes (code/group/map/bundle/switch/reroute/inspect)
       //    keep lightweight `{ _schematicHandle, _meta }` refs with ZERO `.schem`
       //    serialization; only nodes that actively render/export bytes on the
-      //    canvas (`viewer`, `file_output`) resolve handles eagerly (and
+      //    canvas (`viewer`) resolve handles eagerly (and
       //    `OutputNode` resolves on demand via its own `SchematicViewer` /
       //    Download handler, sharing WorkerClient's LRU `getData` cache).
       const handleMemo = new Map<string, Promise<unknown>>();
@@ -781,7 +781,7 @@ export function Editor() {
       };
       const needsEagerResolve = (node: FlowNode | undefined): boolean => {
         if (!node) return false;
-        if (node.type === 'viewer' || node.type === 'file_output') return true;
+        if (node.type === 'viewer') return true;
         if (node.type === 'preview') return (node.data as { mode?: string })?.mode === 'expanded';
         return false;
       };
@@ -823,8 +823,7 @@ export function Editor() {
         );
       }
 
-      // 5. OUTPUT nodes ← __outputs (lazy handles for `output` / `schematic_output`,
-      //    eager bytes only for `file_output` which reads raw DataValue directly).
+      // 5. OUTPUT nodes ← __outputs (lazy handles).
       const outputNames = collectOutputNames(nodes);
       for (const [nodeId, name] of outputNames) {
         if (!(name in outputs)) continue;
@@ -1230,18 +1229,12 @@ export function Editor() {
                 
                 switch (node.type) {
                   case 'code': return '#22c55e40';
-                  case 'input':
-                  case 'number_input':
-                  case 'text_input':
-                  case 'boolean_input':
-                  case 'select_input': return '#a855f7';
+                  case 'input': return '#a855f7';
                   case 'viewer': return '#ec4899';
                   case 'subflow': return '#6366f1';
                   case 'file_input': return '#f97316';
-                  case 'file_output': return '#06b6d4';
-                  case 'schematic_input': return '#f97316';
-                  case 'schematic_output': return '#06b6d4';
-                  case 'schematic_viewer': return '#ec4899';
+                  case 'output': return '#06b6d4';
+                  case 'preview': return '#ec4899';
                   default: return '#525252';
                 }
               }}

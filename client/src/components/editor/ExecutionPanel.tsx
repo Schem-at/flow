@@ -85,8 +85,7 @@ export function ExecutionPanel({ workerClient }: ExecutionPanelProps) {
   // Get input nodes (non-constant ones)
   const inputNodes = useMemo(() => {
     return nodes.filter(n => 
-      n.type?.includes('input') && 
-      !n.type?.includes('schematic') &&
+      (n.type === 'input' || n.type === 'file_input') &&
       !n.data.isConstant
     );
   }, [nodes]);

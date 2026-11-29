@@ -1,8 +1,9 @@
 import { expandFormNodes } from '../compile/form.js';
+import { migrateLegacyNodeTypes } from '../compile/migrate.js';
 import { defaultValueForType, type FlowType } from '../types/flow-type.js';
 import { inputFieldType, toolFieldPresentation, type ToolFieldPresentation } from './fields.js';
 
-export const TOOL_INPUT_TYPES = new Set(['input', 'static_input', 'file_input', 'number_input', 'text_input', 'boolean_input', 'select_input']);
+export const TOOL_INPUT_TYPES = new Set(['input', 'file_input']);
 export interface ToolInputNode { id: string; type?: string; data?: Record<string, any> }
 export const inputName = (node: ToolInputNode): string => node.data?.inputName || node.data?.label || node.id;
 export const inputDefault = (node: ToolInputNode): unknown => (node.type === 'file_input' ? node.data?.fileData ?? node.data?.value : node.data?.value) ?? node.data?.config?.default ?? defaultValueForType(inputFieldType(node));
@@ -17,7 +18,7 @@ export type InputJsonSchema = Record<string, any>;
 
 /** This projection is the input API, regardless of whether a form or HTTP calls it. */
 export function getToolInputContract(graph: { nodes: ToolInputNode[]; edges?: any[] }) {
-  const expanded = expandFormNodes({ nodes: graph.nodes.map(n => ({ ...n, type: n.type ?? 'unknown', data: n.data ?? {} })), edges: graph.edges ?? [] });
+  const expanded = expandFormNodes(migrateLegacyNodeTypes({ nodes: graph.nodes.map(n => ({ ...n, type: n.type ?? 'unknown', data: n.data ?? {} })), edges: graph.edges ?? [] }));
   const used = new Set<string>();
   const fields: ToolInputField[] = [];
   for (const source of expanded.nodes) {

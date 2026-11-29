@@ -13,7 +13,7 @@ export function inputFieldType(node: { type?: string; data?: Record<string, any>
   const d = node.data ?? {}, f = d.toolField ?? {}, c = { ...d, ...d.config, ...f };
   if (d.fieldType) return d.fieldType;
   const value = d.value ?? c.default;
-  const kind = f.kind ?? d.dataType ?? (node.type?.endsWith('_input') && node.type !== 'static_input' ? node.type.replace('_input', '') : typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : value && typeof value === 'object' ? 'unknown' : 'string');
+  const kind = f.kind ?? d.dataType ?? (node.type === 'file_input' ? 'file' : typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : value && typeof value === 'object' ? 'unknown' : 'string');
   const options = Array.isArray(c.options) ? c.options.map((o: any) => typeof o === 'object' ? o.value : o) : Object.keys(c.options ?? {});
   switch (kind) {
     case 'palette': return { kind: 'palette', default: value ?? DEFAULT_PALETTE };

@@ -71,7 +71,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
       nodes: [
         {
           id: 'w',
-          type: 'number_input',
+          type: 'input',
           data: { label: 'width', value: 6 },
         },
         {
@@ -101,7 +101,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
         },
         {
           id: 'out1',
-          type: 'schematic_output',
+          type: 'output',
           data: { label: 'schematic' },
         },
         {
@@ -276,7 +276,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
   it('keeps hashFlowStructure stable across input slider drags while invalidating on code/edge edits', () => {
     const base = {
       nodes: [
-        { id: 'r', type: 'number_input', data: { label: 'radius', value: 12 } },
+        { id: 'r', type: 'input', data: { label: 'radius', value: 12 } },
         { id: 'c', type: 'code', data: { label: 'Make', code: 'const radius = input.slider("radius", 12); return radius * 2;' } },
         { id: 'o', type: 'output', data: { label: 'out' } },
       ],
@@ -319,8 +319,8 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
 
     const flow = {
       nodes: [
-        { id: 'size', type: 'number_input', data: { label: 'size', value: 4 } },
-        { id: 'accent', type: 'text_input', data: { label: 'accent', value: 'gold_block' } },
+        { id: 'size', type: 'input', data: { label: 'size', value: 4 } },
+        { id: 'accent', type: 'input', data: { label: 'accent', value: 'gold_block' } },
         {
           id: 'n1',
           type: 'code',
@@ -351,7 +351,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
             `,
           },
         },
-        { id: 'out1', type: 'schematic_output', data: { label: 'schematic' } },
+        { id: 'out1', type: 'output', data: { label: 'schematic' } },
         { id: 'out2', type: 'output', data: { label: 'blocks' } },
         { id: 'out3', type: 'output', data: { label: 'top' } },
       ],
@@ -524,8 +524,8 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
 
     const flow = {
       nodes: [
-        { id: 'size', type: 'number_input', data: { label: 'size', value: 4 } },
-        { id: 'label', type: 'text_input', data: { label: 'label', value: 'v1' } },
+        { id: 'size', type: 'input', data: { label: 'size', value: 4 } },
+        { id: 'label', type: 'input', data: { label: 'label', value: 'v1' } },
         {
           id: 'n1',
           type: 'code',
@@ -552,7 +552,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
             `,
           },
         },
-        { id: 'out1', type: 'schematic_output', data: { label: 'schematic' } },
+        { id: 'out1', type: 'output', data: { label: 'schematic' } },
         { id: 'out2', type: 'output', data: { label: 'summary' } },
       ],
       edges: [
@@ -683,7 +683,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
     // Grid CoW: mutating a memoized upstream Grid via grid.set() must not corrupt cached Grid!
     const gridFlow = {
       nodes: [
-        { id: 'v', type: 'number_input', data: { label: 'v', value: 10 } },
+        { id: 'v', type: 'input', data: { label: 'v', value: 10 } },
         {
           id: 'g1',
           type: 'code',

@@ -87,7 +87,7 @@ describe('the public tool input contract', () => {
   it('infers old untyped values without emitting invalid TypeScript defaults', () => {
     expect(inputFieldType({ type: 'input', data: { value: 5 } }).kind).toBe('number');
     expect(inputFieldType({ type: 'input', data: { value: { a: 1 } } }).kind).toBe('unknown');
-    expect(inputFieldType({ type: 'boolean_input', data: { value: false } }).kind).toBe('boolean');
+    expect(inputFieldType({ type: 'input', data: { value: false } }).kind).toBe('boolean');
   });
 
   it('decodes saved uploads and enforces file constraints inside custom objects', () => {

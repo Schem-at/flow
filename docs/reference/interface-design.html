@@ -1,0 +1,150 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Flow Interface: design</title><style>
+:root{--bg:#f6f5f2;--panel:#fff;--ink:#1c1b19;--muted:#6b6862;--line:#e2dfd8;--accent:#b0257f;--code:#efede8;--soft:#faf9f7;--in:#1f9d6b;--out:#e0782a;--sec:#7c5cff;--bad:#c2410c;--good:#15803d}
+@media (prefers-color-scheme:dark){:root{--bg:#121114;--panel:#1c1b1f;--ink:#edece8;--muted:#a19e98;--line:#2f2d33;--accent:#f06bc0;--code:#28262c;--soft:#18171a;--bad:#fb923c;--good:#4ade80}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:860px;margin:0 auto;padding:16px 14px 80px;overflow-wrap:break-word}
+h1{font-size:28px;line-height:1.15;margin:8px 0}h2{font-size:21px;margin:38px 0 6px}h2 small{display:block;font-size:14px;font-weight:400;color:var(--muted)}
+p{margin:0 0 10px}.muted{color:var(--muted)}a{color:var(--accent)}code{font:13px ui-monospace,Menlo,monospace;background:var(--code);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+.cap{font-size:13px;color:var(--muted);text-align:center;margin-top:10px}
+.two{display:grid;grid-template-columns:1fr;gap:12px}@media(min-width:640px){.two{grid-template-columns:1fr 1fr}}
+.tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:2px 8px;border-radius:999px;margin-bottom:8px}.tag.bad{background:color-mix(in srgb,var(--bad) 18%,transparent);color:var(--bad)}.tag.good{background:color-mix(in srgb,var(--good) 18%,transparent);color:var(--good)}
+.canvas{background:var(--soft);background-image:radial-gradient(var(--line) 1px,transparent 1px);background-size:14px 14px;border:1px dashed var(--line);border-radius:10px;padding:14px 18px 14px 12px;display:flex;flex-direction:column;gap:10px}
+.mn{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:visible;position:relative;max-width:230px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.mh{color:#fff;font-size:13px;font-weight:600;padding:5px 10px;border-radius:8px 8px 0 0}.mh.in{background:var(--in)}.mh.out{background:var(--out)}.mh.sec{background:var(--sec)}.mh.form{background:#8a8580}
+.mr,.srow{display:flex;justify-content:space-between;align-items:center;font:12.5px ui-monospace,Menlo,monospace;padding:6px 10px;position:relative}.srow{border-top:1px solid var(--line);font-family:inherit;font-size:13.5px}.srow .v{font:12.5px ui-monospace,Menlo,monospace;color:var(--muted)}
+.p{position:absolute;right:-6px;top:50%;margin-top:-5.5px;width:11px;height:11px;border-radius:50%;background:var(--panel);border:2.5px solid var(--in)}
+.sdesc{font-size:12px;color:var(--muted);padding:4px 10px 6px}
+.arrow{text-align:center;font-size:13px;color:var(--muted);padding:2px 0}.arrow b{display:inline-block;background:var(--accent);color:#fff;border-radius:999px;padding:3px 12px;font-weight:600}
+.ghost{opacity:.55;border-style:dashed}
+.anat{display:grid;grid-template-columns:1fr;gap:6px}.anat div{display:flex;gap:10px;align-items:baseline;border-left:3px solid var(--in);padding:4px 10px;background:var(--soft);border-radius:0 8px 8px 0}.anat b{min-width:92px;font:600 13px ui-monospace,Menlo,monospace}.anat span{font-size:14px}.anat .cv{border-left-color:var(--accent)}
+.tree{font:13px/1.9 ui-monospace,Menlo,monospace;white-space:pre;overflow-x:auto}.tree .s{color:var(--sec);font-weight:700}.tree .f{color:var(--in)}.tree .o{color:var(--out)}.tree .c{color:var(--muted)}
+.form{border:1px solid var(--line);border-radius:12px;overflow:hidden}.form h4{margin:0;padding:8px 12px;background:var(--soft);font-size:14px;border-bottom:1px solid var(--line)}.form h4 small{display:block;font-weight:400;color:var(--muted);font-size:12px}
+.fld{padding:8px 12px}.fld label{display:block;font-size:13px;font-weight:600}.fld small{color:var(--muted);font-size:12px}
+.slider{height:6px;border-radius:3px;background:var(--line);position:relative;margin:10px 0 4px}.slider i{position:absolute;left:0;top:0;height:6px;width:18%;background:var(--accent);border-radius:3px}.slider b{position:absolute;left:18%;top:-5px;width:16px;height:16px;border-radius:50%;background:var(--accent);margin-left:-8px}
+.rng{display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
+.pick{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:13px;margin-top:4px}.sw{width:18px;height:18px;border-radius:4px;flex:none}
+.sws{display:flex;gap:3px;flex-wrap:wrap;margin-top:6px}.sws i{width:20px;height:20px;border-radius:4px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:0}
+.term{background:#16151a;color:#e8e6e1;border-radius:12px;padding:12px;overflow-x:auto;font:12.5px/1.6 ui-monospace,Menlo,monospace;white-space:pre}.term b{color:#f06bc0;font-weight:400}.term i{color:#8d8a94;font-style:normal}.term u{color:#7dd3a8;text-decoration:none}
+.pipe{display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center;font-size:13px}.pipe span{border:1px solid var(--line);background:var(--soft);border-radius:8px;padding:6px 10px}.pipe em{font-style:normal;color:var(--muted)}.pipe .x{border-color:var(--bad);color:var(--bad);text-decoration:line-through}.pipe .ok{border-color:var(--good)}
+.steps{list-style:none;padding:0;margin:0;counter-reset:s}.steps li{counter-increment:s;position:relative;padding:0 0 10px 44px}.steps li::before{content:counter(s);position:absolute;left:0;top:0;width:30px;height:30px;border-radius:10px;background:var(--accent);color:#fff;font-weight:700;display:grid;place-items:center}.steps b{display:block}.steps span{font-size:14px;color:var(--muted)}
+.dec{border:2px solid var(--accent);border-radius:14px;padding:14px;margin:12px 0;background:var(--panel)}.opt{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:8px}.opt b{display:block}.opt.rec{border-color:var(--good)}.opt small{color:var(--muted)}
+.calls{display:grid;grid-template-columns:1fr;gap:8px}@media(min-width:640px){.calls{grid-template-columns:1fr 1fr}}.call{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:14px}.call b{display:block;font-size:14px}
+</style></head><body><main>
+<p><a href="./">← Flow reference</a></p>
+<h1>Flow Interface</h1>
+<p class="muted">Design for approval · nothing is built yet</p>
+<div class="fig"><p style="font-size:18px;margin:0"><b>Structure is something a flow <i>has</i>, not something you wire.</b></p><p class="muted" style="margin:6px 0 0">Single inputs stay single. Grouping is a construct you can merge and unmerge at will.</p></div>
+
+<h2>1. The problem today<small>The Form node is another input pretending to be structure</small></h2>
+<div class="two">
+<div class="fig"><span class="tag bad">today</span>
+<div class="canvas"><div class="mn"><div class="mh form">📝 Form “Tower”</div><div class="srow"><span>🔢 <b>height</b></span><span class="v">8</span><i class="p"></i></div><div class="srow"><span>🧱 <b>block</b></span><span class="v">stone_bricks</span><i class="p"></i></div><div class="srow"><span>🎨 <b>palette</b></span><span class="v">concrete</span><i class="p"></i></div></div></div>
+<div class="arrow">compiler secretly explodes it ↓</div>
+<div class="canvas"><div class="mn ghost"><div class="mh in">🔢 form1__f_height</div><div class="mr"><span>8</span><i class="p"></i></div></div><div class="mn ghost"><div class="mh in">🧱 form1__f_block</div><div class="mr"><span>stone_bricks</span><i class="p"></i></div></div><div class="mn ghost"><div class="mh in">🎨 form1__f_palette</div><div class="mr"><span>concrete</span><i class="p"></i></div></div></div>
+<p class="cap">A node type that only exists to be taken apart again</p></div>
+<div class="fig"><span class="tag bad">today</span><p><b>One field, three ways to say its type</b></p>
+<div class="anat"><div><b>fieldType</b><span>the newer way</span></div><div><b>dataType + widgetType</b><span>the older way</span></div><div><b>guessed</b><span>from whatever value is typed in</span></div></div>
+<p style="margin-top:12px"><b>The default is the canvas value</b></p><p class="muted">Change a number while experimenting and you have changed what every CLI run and tool page starts from.</p>
+<p><b>A section is a string</b></p><p class="muted">Repeated on every field. Rename it in one place and the group splits in two.</p></div>
+</div>
+
+<h2>2. Merge and unmerge<small>The same three input nodes, before and after. Nothing is created or destroyed.</small></h2>
+<div class="fig"><div class="two">
+<div><span class="tag good">single inputs</span><div class="canvas"><div class="mn "><div class="mh in">🔢 height</div><div class="mr"><span>8</span><i class="p"></i></div></div><div class="mn "><div class="mh in">🧱 block</div><div class="mr"><span>stone_bricks</span><i class="p"></i></div></div><div class="mn "><div class="mh in">🎨 palette</div><div class="mr"><span>concrete</span><i class="p"></i></div></div></div></div>
+<div><span class="tag good">merged into a section</span><div class="canvas"><div class="mn"><div class="mh sec">▦ Tower</div><div class="sdesc">Size and material of the tower</div><div class="srow"><span>🔢 <b>height</b></span><span class="v">8</span><i class="p"></i></div><div class="srow"><span>🧱 <b>block</b></span><span class="v">stone_bricks</span><i class="p"></i></div><div class="srow"><span>🎨 <b>palette</b></span><span class="v">concrete</span><i class="p"></i></div></div></div></div>
+</div>
+<div class="arrow" style="margin-top:10px"><b>Merge →</b> &nbsp; <b>← Unmerge</b></div>
+<p class="cap">Each row keeps its own port, so wires never move. The card is a drawing of the three nodes, not a node itself. Drag a row out to remove it from the section.</p></div>
+
+<h2>2b. One wire for the whole section<small>Optional, to keep wiring clean</small></h2>
+<div class="fig"><div class="two">
+<div><span class="tag bad">three wires</span><div class="canvas" style="flex-direction:row;align-items:center;gap:26px"><div class="mn" style="flex:1"><div class="mh sec">▦ Tower</div><div class="srow"><span>🔢 <b>height</b></span><span class="v">8</span><i class="p"></i></div><div class="srow"><span>🧱 <b>block</b></span><span class="v">stone</span><i class="p"></i></div><div class="srow"><span>🎨 <b>palette</b></span><span class="v">concrete</span><i class="p"></i></div></div><div class="mn" style="flex:1"><div class="mh" style="background:#7c5cff">📜 Build</div><div class="srow"><i class="p" style="right:auto;left:-6px;border-color:#7c5cff"></i><span>height</span></div><div class="srow"><i class="p" style="right:auto;left:-6px;border-color:#7c5cff"></i><span>block</span></div><div class="srow"><i class="p" style="right:auto;left:-6px;border-color:#7c5cff"></i><span>palette</span></div></div></div></div>
+<div><span class="tag good">one wire</span><div class="canvas" style="flex-direction:row;align-items:center;gap:26px"><div class="mn" style="flex:1"><div class="mh sec" style="position:relative">▦ Tower<i class="p" style="border-color:#fff;background:var(--sec)"></i></div><div class="srow"><span>🔢 <b>height</b></span><span class="v">8</span><i class="p"></i></div><div class="srow"><span>🧱 <b>block</b></span><span class="v">stone</span><i class="p"></i></div><div class="srow"><span>🎨 <b>palette</b></span><span class="v">concrete</span><i class="p"></i></div></div><div class="mn" style="flex:1"><div class="mh" style="background:#7c5cff">📜 Build</div><div class="srow"><i class="p" style="right:auto;left:-6px;border-color:#7c5cff"></i><span>tower</span></div></div></div>
+<div class="term" style="margin-top:10px"><i>// in the script</i>
+<b>const</b> { height, block, palette } = input.object('tower');</div></div>
+</div>
+<p class="cap">A port on the section header carries <code>{ height, block, palette }</code> as one typed value. The row ports stay, so a single field can still be wired on its own. Still not a node: the compiler just reads the three inputs into one object.</p></div>
+
+<h2>3. Anatomy of a field<small>One input node = one field, declared once</small></h2>
+<div class="fig"><div class="two"><div class="canvas" style="justify-content:center"><div class="mn "><div class="mh in">🔢 height</div><div class="mr"><span>12</span><i class="p"></i></div></div></div>
+<div class="anat"><div><b>name</b><span><code>height</code> · the API and CLI key</span></div><div><b>label</b><span>Tower height</span></div><div><b>description</b><span>How many blocks tall</span></div><div><b>type</b><span>number · whole numbers</span></div><div><b>default</b><span><code>8</code> · what the CLI, API and tool form start from</span></div><div><b>range</b><span><code>3 … 64</code> step <code>1</code></span></div><div class="cv"><b>canvas value</b><span><code>12</code> · what you are trying right now, editor only</span></div></div></div>
+<p class="cap">On the node: “reset to default” and “make this the default”</p></div>
+
+<h2>4. Where the structure lives<small>A small tree on the flow. It holds ids and presentation, never field data.</small></h2>
+<div class="fig"><div class="tree"><span class="c">flow.interface</span>
+├─ inputs
+│  ├─ <span class="s">section “Tower”</span>      <span class="c">2 columns</span>
+│  │  ├─ <span class="f">→ height</span>
+│  │  └─ <span class="f">→ block</span>
+│  ├─ <span class="s">section “Look”</span>       <span class="c">advanced · collapsed</span>
+│  │  └─ <span class="f">→ palette</span>
+│  └─ <span class="f">→ seed</span>               <span class="c">ungrouped</span>
+└─ outputs
+   └─ <span class="s">section “Build”</span>      <span class="c">download as zip</span>
+      ├─ <span class="o">→ tower</span>
+      └─ <span class="o">→ preview</span></div>
+<p class="cap">The arrows are node ids. The compiler ignores this tree entirely; it only shapes what people see.</p></div>
+
+<h2>5. One tree, three renderings</h2>
+<div class="two">
+<div class="fig"><span class="tag good">tool form</span>
+<div class="form"><h4>Tower<small>Size and material of the tower</small></h4><div class="cols">
+<div class="fld"><label>Tower height</label><div class="slider"><i></i><b></b></div><div class="rng"><span>3</span><span>8</span><span>64</span></div></div>
+<div class="fld"><label>Block</label><div class="pick"><span class="sw" style="background:#7a7a78"></span>stone_bricks</div></div></div></div>
+<div class="form" style="margin-top:8px"><h4>▸ Look <small>advanced</small></h4><div class="fld"><label>Palette</label><div class="pick">concrete ▾</div><div class="sws"><i style="background:#cfd5d6"></i><i style="background:#e06101"></i><i style="background:#a9309f"></i><i style="background:#2489c7"></i><i style="background:#f1af15"></i><i style="background:#5ea918"></i><i style="background:#d5658f"></i><i style="background:#373a3e"></i><i style="background:#7d7d73"></i><i style="background:#157788"></i><i style="background:#64209c"></i><i style="background:#2d2f8f"></i><i style="background:#603c20"></i><i style="background:#495b24"></i><i style="background:#8e2121"></i><i style="background:#080a0f"></i></div><small>choices read from Nucleation</small></div></div></div>
+<div class="fig"><span class="tag good">command line</span>
+<div class="term">$ flow-run tower.flow <b>--help</b>
+
+<u>Tower</u>  <i>Size and material of the tower</i>
+  <b>--height</b> &lt;3..64&gt;    Tower height
+                      <i>(default 8)</i>
+  <b>--block</b> &lt;block&gt;     <i>(default stone_bricks)</i>
+
+<u>Look</u>  <i>advanced</i>
+  <b>--palette</b> &lt;preset&gt;  <i>(default concrete)</i>
+
+  <b>--seed</b> &lt;number&gt;     <i>(default 1)</i>
+
+$ flow-run tower.flow <b>--height</b> 20 \
+    <b>--palette</b> wool <b>--out-dir</b> out</div>
+<p class="cap">The API schema comes from the same tree. <code>-i name=value</code> keeps working.</p></div>
+</div>
+
+<h2>6. Blocks and palettes<small>Minecraft ground truth, straight from Nucleation</small></h2>
+<div class="fig"><span class="tag bad">today</span><div class="pipe"><span>block / palette picker</span><em>→</em><span class="x">Laravel /api/tools/blocks</span><em>→</em><span class="x">PHP</span><em>→</em><span>Nucleation</span></div>
+<div style="height:14px"></div><span class="tag good">proposed</span><div class="pipe"><span>block / palette picker</span><em>→</em><span class="ok">Nucleation WASM in the page</span></div>
+<p class="cap">Flow’s core already resolves palettes through Nucleation (including <code>survival</code> and <code>custom</code>). Only the editor’s picker widgets call Laravel, so this is smaller than it sounds.</p></div>
+
+<h2>7. Outputs get sections too</h2>
+<div class="fig"><div class="two"><div class="canvas"><div class="mn"><div class="mh out">▦ Build</div><div class="sdesc">Everything you need to place it</div><div class="srow"><span>📤 <b>tower</b></span><span class="v">.schem</span></div><div class="srow"><span>🖼️ <b>preview</b></span><span class="v">.png</span></div></div></div>
+<div><p><b>In the browser</b><br><span class="muted">one “Download Build.zip” button</span></p><p><b>On the command line</b><br><span class="muted"><code>--out-dir out</code> writes <code>out/Build.zip</code></span></p><p><b>Server and API</b><br><span class="muted">unchanged</span></p></div></div></div>
+
+<h2>8. Clean replacement<small>Decided: no migration code</small></h2>
+<div class="fig"><div class="pipe"><span class="x">old flows</span><em>→</em><span class="x">convert on load</span><em>→</em><span>new editor</span></div><div style="height:12px"></div><div class="pipe"><span class="ok">format 3 only</span><em>anything else is refused with a clear message</em></div>
+<p class="cap">Deleted outright: the Form node, the old input keys, the subflow node and all migration code. The handful of flows worth keeping are ported by hand afterwards.</p>
+<div class="opt"><b>Authored tools go to a new folder</b><small>Ported versions are written to <code>flow/flows/</code>. The eight files in <code>flow/tools</code> stay untouched so Laravel’s current tool pages keep working.</small></div></div>
+
+<h2>9. Build order<small>Each step lands with tests and leaves everything running</small></h2>
+<div class="fig"><ol class="steps">
+<li><b>Core model</b><span>Fields, the interface tree, the new contract. Delete the Form node, subflow and all migration code. Port examples and test fixtures.</span></li>
+<li><b>Blocks and palettes from Nucleation</b><span>Remove the Laravel calls from the pickers.</span></li>
+<li><b>CLI flags and generated help</b><span>Needs a small Nucleation patch release for <code>nucleation flow</code>.</span></li>
+<li><b>Editor</b><span>Merged section card, merge / unmerge, the Interface panel for reordering and reshaping.</span></li>
+<li><b>Output sections</b><span>Labels, descriptions, zip bundling.</span></li>
+<li><b>Port the authored tools</b><span>By hand, into <code>flow/flows/</code>.</span></li></ol></div>
+
+<h2>Independent of Laravel<small>Decided: the new runtime is defined on its own terms</small></h2>
+<div class="fig"><div class="pipe"><span class="ok">core</span><span class="ok">runtime</span><span class="ok">CLI</span><span class="ok">editor</span><em>one contract, designed freely</em></div><div style="height:12px"></div><div class="pipe"><span>Laravel</span><em>stores flow JSON, nothing more</em></div>
+<p class="cap">No backward-compatible shapes are kept for Laravel’s sake. Its existing tool pages keep running on their own parser against the untouched files in <code>flow/tools</code>; replacing that is separate, later work.</p></div>
+<h2>Calls I made, for you to check</h2>
+<div class="calls">
+<div class="call"><b>“Section”, not “group”</b>In data and code, because <code>group</code> is already a node type. The editor can still say Group.</div>
+<div class="call"><b>Default ≠ canvas value</b>The default is what the CLI, API and forms start from; the canvas value is editor-only.</div>
+<div class="call"><b>Names must be identifiers</b>Enforced everywhere, so every field gets a <code>--flag</code>.</div>
+<div class="call"><b>Subflow goes too</b>It only worked through migration code; <code>group</code> replaces it.</div>
+<div class="call"><b>Not in the first version</b>Sections inside sections.</div>
+<div class="call"><b>Stored at the top level</b><code>flow.interface</code>, beside nodes and edges: it is a core part of a flow.</div>
+</div>
+</main></body></html>

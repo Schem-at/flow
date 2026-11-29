@@ -17,7 +17,10 @@ function makeFlow(nodes: NodeData[]): FlowData {
   };
 }
 
-function makeNode(overrides: Partial<NodeData> & Pick<NodeData, 'id' | 'type'>): NodeData {
+// `type` is a plain string so these tests can also feed in the removed legacy
+// node types (number_input, schematic_output, …) that stored flows may still
+// contain; the extractors migrate them before reading.
+function makeNode(overrides: Partial<Omit<NodeData, 'type'>> & { id: string; type: string }): NodeData {
   return {
     position: { x: 0, y: 0 },
     data: {},
