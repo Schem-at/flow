@@ -23,6 +23,7 @@ import {
 } from '../lib/embedContext';
 import { GeneratedToolForm } from './GeneratedToolForm';
 import { ToolOutput } from './blocks/NativeViewers';
+import { ToolOutputList } from './ToolOutputList';
 import { ToolComments } from './ToolComments';
 import { toolApi } from '../lib/toolApi';
 import { resumeTool } from '../lib/resumeTool';
@@ -608,12 +609,8 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
                     </div>
                   )}
 
-                  {Object.entries(outputs).map(([name,value]) => {
-                    const viewer = <ToolOutput name={name} value={value} getData={getData} active={!isRunning} preferredFormat={typeof inputs.format === 'string' ? inputs.format : undefined}/>;
-                    return /^(metadata|stats|info)$/i.test(name)
-                      ? <details key={name} className="my-4 border-t border-white/10 pt-4"><summary className="mb-3 cursor-pointer text-xs text-neutral-400">{name}</summary>{viewer}</details>
-                      : <div key={name} className="mb-6"><h3 className="mb-3 text-xs text-neutral-500">{name}</h3>{viewer}</div>;
-                  })}
+                  <ToolOutputList items={contract?.interface.outputs} outputs={outputs} getData={getData} disabled={isRunning}
+                    renderOutput={(name, value) => <ToolOutput name={name} value={value} getData={getData} active={!isRunning} preferredFormat={typeof inputs.format === 'string' ? inputs.format : undefined}/>}/>
                   {debug && Object.entries(trace).map(([id,entry])=><details key={id} className="border-t border-white/10 py-3 text-xs text-neutral-400"><summary className="cursor-pointer">{(n=>n?.data.label ?? n?.data.field?.name ?? id)(data.jsonContent.nodes.find(n=>n.id===id))} · {entry.status} · {entry.ms?.toFixed(1)} ms</summary><pre className="my-3 max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(entry.value,null,2)}</pre>{entry.message && <p className="text-red-400">{entry.message}</p>}{data.jsonContent.nodes.some(n=>n.id===id && n.type==='code') && <button disabled={isRunning} className="rounded border border-white/10 px-3 py-2" onClick={()=>handleRun(id)}>Run from here</button>}</details>)}
                 </div>
               </div>

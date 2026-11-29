@@ -10,7 +10,9 @@ import { useLocalExecutor } from "../../hooks/useLocalExecutor";
 import type { ViewerProps } from "./registry";
 import { SchematicViewer, JsonViewer } from "./viewers";
 import { toolApi } from "../../lib/toolApi";
+import { bytesOf, isChartOutput, isSchematicOutput, outputFile } from "../../lib/outputBundle";
 import {
+    downloadBytes,
     downloadText,
     downloadBarChartPng,
     rowsToCsv,
@@ -18,28 +20,6 @@ import {
 const AnimatedScene = lazy(() => import("./AnimatedScene"));
 const btn =
     "rounded border border-white/15 px-3 py-1.5 text-xs text-neutral-300 hover:bg-white/10 disabled:opacity-40";
-export function downloadBytes(name: string, bytes: Uint8Array) {
-    const url = URL.createObjectURL(new Blob([bytes.slice().buffer]));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-function bytesOf(value: any): Uint8Array | null {
-    const data = value?.data ?? value?.base64 ?? value;
-    if (data instanceof Uint8Array) return data;
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    if (typeof data === "string") {
-        try {
-            return Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-        } catch {
-            return null;
-        }
-    }
-    if (Array.isArray(data)) return Uint8Array.from(data);
-    return null;
-}
 export function ChartViewer({ value }: ViewerProps) {
     const chart = value as any;
     const rows: { label: string; value: number }[] = Array.isArray(value)
@@ -151,11 +131,9 @@ export function ToolOutput({
     const obj = resolved ?? value,
         bytes = bytesOf(obj),
         native = value?.metadata?.nativeType;
-    const schematic =
-        !!value?._schematicHandle ||
-        ["schem", "schematic", "litematic", "nbt", "mcstructure"].includes(
-            obj?.format,
-        );
+    const schematic = isSchematicOutput(value, resolved);
+    // The file this output downloads as: the same one a section's zip carries.
+    const file = outputFile(name, value, resolved);
     if (native)
         return (
             <NativeViewer
@@ -166,10 +144,7 @@ export function ToolOutput({
                 getData={getData}
             />
         );
-    if (
-        value?.kind === "chart" ||
-        (Array.isArray(value?.labels) && Array.isArray(value?.values))
-    )
+    if (isChartOutput(value))
         return <ChartViewer type={{ kind: "chart" }} value={value} />;
     if (schematic)
         return (
@@ -189,19 +164,13 @@ export function ToolOutput({
                 />
             </div>
         );
-    if (bytes && (obj?.format || value instanceof Uint8Array))
+    if (file && bytes && (obj?.format || value instanceof Uint8Array))
         return (
             <div className="text-xs text-neutral-400">
                 {bytes.byteLength.toLocaleString()} bytes{" "}
                 <button
                     className={btn}
-                    onClick={() =>
-                        downloadBytes(
-                            obj?.metadata?.name ??
-                                `${name}.${obj?.format ?? "bin"}`,
-                            bytes,
-                        )
-                    }
+                    onClick={() => downloadBytes(file.name, file.bytes)}
                 >
                     Download file
                 </button>
@@ -210,19 +179,14 @@ export function ToolOutput({
     return (
         <div className="space-y-2">
             <JsonViewer type={{ kind: "unknown" }} value={value} />
-            <button
-                className={btn}
-                onClick={() =>
-                    downloadText(
-                        `${name}.${typeof value === "string" ? "txt" : "json"}`,
-                        typeof value === "string"
-                            ? value
-                            : JSON.stringify(value, null, 2),
-                    )
-                }
-            >
-                Download {typeof value === "string" ? "text" : "JSON"}
-            </button>
+            {file && (
+                <button
+                    className={btn}
+                    onClick={() => downloadBytes(file.name, file.bytes)}
+                >
+                    Download {typeof value === "string" ? "text" : "JSON"}
+                </button>
+            )}
         </div>
     );
 }

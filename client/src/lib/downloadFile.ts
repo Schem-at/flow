@@ -20,6 +20,15 @@ export function filenameForOutput(outputName: string, base = 'flow-output'): str
   return KNOWN_EXTENSIONS.has(name) ? `${base}.${name}` : `${outputName}.txt`;
 }
 
+export function downloadBytes(name: string, bytes: Uint8Array): void {
+  const url = URL.createObjectURL(new Blob([bytes.slice().buffer]));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function downloadText(filename: string, content: string, mime = 'text/plain'): void {
   const blob = new Blob([content], { type: `${mime};charset=utf-8` });
   const url = URL.createObjectURL(blob);

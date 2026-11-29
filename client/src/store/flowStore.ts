@@ -888,7 +888,8 @@ export const useFlowStore = create<FlowState>((set, get) => {
     const before = new Set(sectionIdsIn(get().flowInterface));
     if (!editInterface((graph) => mergeFields(graph, nodeIds, label))) return null;
     const created = sectionIdsIn(get().flowInterface).find((id) => !before.has(id)) ?? null;
-    if (created) {
+    // Only an input section is a card on the canvas; an output section lives in the Interface panel alone.
+    if (created && inputSection(get(), created)) {
       // The new card is what is selected now, in place of the nodes it holds.
       set((state) => ({
         nodes: state.nodes.map((n) => (n.selected ? { ...n, selected: false } : n)),

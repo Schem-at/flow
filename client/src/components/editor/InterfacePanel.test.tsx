@@ -157,12 +157,128 @@ describe('InterfacePanel', () => {
     expect(tree()).toEqual([['size', 'w', 'h'], 's']);
   });
 
-  it('lists the outputs, read-only', () => {
-    const nodes = [...doc().nodes, { id: 'o', type: 'output', position: { x: 800, y: 0 }, data: { label: 'Tower schematic' } }] as FlowData['nodes'];
-    load({ nodes });
-    const outputs = screen.getByLabelText('Outputs');
-    expect(outputs.textContent).toContain('Tower schematic');
-    expect(outputs.querySelector('button, input, select')).toBeNull();
+  describe('outputs', () => {
+    const OUT = [
+      { id: 'o1', type: 'output', position: { x: 800, y: 0 }, data: { label: 'Tower schematic' } },
+      { id: 'o2', type: 'output', position: { x: 800, y: 100 }, data: { label: 'Materials' } },
+      { id: 'o3', type: 'output', position: { x: 800, y: 200 }, data: { label: 'Report' } },
+    ];
+    const loadOutputs = (outputs: FlowInterface['outputs'] = []) =>
+      load({ nodes: [...doc().nodes, ...OUT] as FlowData['nodes'], interface: { ...sized(), outputs } });
+    const grouped = (section: Record<string, unknown> = {}): FlowInterface['outputs'] =>
+      [{ field: 'o3' }, { section: { id: 'files', label: 'Files', items: [{ field: 'o1' }, { field: 'o2' }], ...section } }];
+    const list = () => screen.getByLabelText('Outputs');
+    const outputs = () => useFlowStore.getState().exportFlow().interface!.outputs;
+    const outputSection = () => (outputs().find((item) => 'section' in item) as any)?.section;
+    const outputTree = () => Array.from(list().children)
+      .filter((li) => li.hasAttribute('data-field') || li.hasAttribute('data-section'))
+      .map((li) => li.getAttribute('data-field') ?? [li.getAttribute('data-section'), ...Array.from(li.querySelectorAll('[data-field]')).map((f) => f.getAttribute('data-field'))]);
+
+    it('lists the outputs as a tree, by their labels', () => {
+      loadOutputs(grouped());
+      expect(outputTree()).toEqual(['o3', ['files', 'o1', 'o2']]);
+      expect(list().textContent).toContain('Tower schematic');
+      expect((within(list()).getByLabelText('Output group label') as HTMLInputElement).value).toBe('Files');
+    });
+
+    it('"Group outputs" makes a section of the ticked outputs and leaves the nodes alone', () => {
+      loadOutputs();
+      const nodesBefore = JSON.stringify(useFlowStore.getState().exportFlow().nodes);
+      const group = screen.getByRole('button', { name: 'Group outputs' }) as HTMLButtonElement;
+      expect(group.disabled).toBe(true);
+
+      fireEvent.click(screen.getByLabelText('Select output Materials'));
+      fireEvent.click(screen.getByLabelText('Select output Report'));
+      expect(group.disabled).toBe(false);
+      fireEvent.click(group);
+
+      expect(outputs()).toEqual([{ field: 'o1' }, { section: { id: 'section_1', label: 'Outputs', items: [{ field: 'o2' }, { field: 'o3' }] } }]);
+      expect(outputTree()).toEqual(['o1', ['section_1', 'o2', 'o3']]);
+      expect(JSON.stringify(useFlowStore.getState().exportFlow().nodes)).toBe(nodesBefore);
+      // The selection is used up, and the inputs are as they were.
+      expect(group.disabled).toBe(true);
+      expect(tree()).toEqual(['s', ['size', 'w', 'h']]);
+    });
+
+    it('ungroups a section, keeping its outputs in place', () => {
+      loadOutputs(grouped());
+      fireEvent.click(screen.getByLabelText('Ungroup outputs Files'));
+      expect(outputTree()).toEqual(['o3', 'o1', 'o2']);
+    });
+
+    it('edits the label and description of a section', () => {
+      loadOutputs(grouped());
+      const label = screen.getByLabelText('Output group label');
+      fireEvent.change(label, { target: { value: 'Build files' } });
+      fireEvent.blur(label);
+      const description = screen.getByLabelText('Output group description');
+      fireEvent.change(description, { target: { value: 'Everything to build it.' } });
+      fireEvent.blur(description);
+      expect(outputSection()).toEqual({ id: 'files', label: 'Build files', description: 'Everything to build it.', items: [{ field: 'o1' }, { field: 'o2' }] });
+    });
+
+    it('"Download together as .zip" sets bundle, and unticking removes it', () => {
+      loadOutputs(grouped());
+      const zip = screen.getByLabelText('Download together as .zip') as HTMLInputElement;
+      expect(zip.checked).toBe(false);
+      fireEvent.click(zip);
+      expect(outputSection().bundle).toBe('zip');
+      expect((screen.getByLabelText('Download together as .zip') as HTMLInputElement).checked).toBe(true);
+      fireEvent.click(screen.getByLabelText('Download together as .zip'));
+      expect('bundle' in outputSection()).toBe(false);
+    });
+
+    it('an output section has no form options: they are for inputs', () => {
+      loadOutputs(grouped());
+      const block = list().querySelector('[data-section="files"]')!;
+      expect(within(block as HTMLElement).queryByLabelText('Columns')).toBeNull();
+      expect(within(block as HTMLElement).queryByLabelText('Single wire output')).toBeNull();
+      expect(screen.getByLabelText('Inputs').querySelector('[aria-label="Download together as .zip"]')).toBeNull();
+    });
+
+    it('the arrow buttons reorder outputs and sections, and are real buttons', () => {
+      loadOutputs(grouped());
+      const up = screen.getByLabelText('Move output Report up') as HTMLButtonElement;
+      expect(up.tagName).toBe('BUTTON');
+      expect(up.disabled).toBe(true);
+      fireEvent.click(screen.getByLabelText('Move output Report down'));
+      expect(outputTree()).toEqual([['files', 'o1', 'o2'], 'o3']);
+      fireEvent.click(screen.getByLabelText('Move output group Files down'));
+      expect(outputTree()).toEqual(['o3', ['files', 'o1', 'o2']]);
+      fireEvent.click(screen.getByLabelText('Move output Materials up'));
+      expect(outputTree()).toEqual(['o3', ['files', 'o2', 'o1']]);
+      expect((screen.getByLabelText('Move output Materials up') as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    it('moves an output into a section and out of it', () => {
+      loadOutputs(grouped());
+      fireEvent.change(screen.getByLabelText('Group of output Report'), { target: { value: 'files' } });
+      expect(outputTree()).toEqual([['files', 'o1', 'o2', 'o3']]);
+      fireEvent.change(screen.getByLabelText('Group of output Materials'), { target: { value: '' } });
+      expect(outputTree()).toEqual([['files', 'o1', 'o3'], 'o2']);
+    });
+
+    it('drag and drop reorders outputs and sections, within the outputs only', () => {
+      loadOutputs(grouped());
+      const row = (id: string) => document.querySelector(`[data-field="${id}"]`)!;
+      const drag = (from: Element, to: Element) => { fireEvent.dragStart(from); fireEvent.dragOver(to); fireEvent.drop(to); };
+
+      drag(row('o2'), row('o1'));                                   // inside the section
+      expect(outputTree()).toEqual(['o3', ['files', 'o2', 'o1']]);
+      drag(row('o3'), document.querySelector('[data-drop="section-end:files"]')!);
+      expect(outputTree()).toEqual([['files', 'o2', 'o1', 'o3']]);
+      drag(row('o1'), document.querySelector('[data-drop="end:outputs"]')!);
+      expect(outputTree()).toEqual([['files', 'o2', 'o3'], 'o1']);
+      drag(document.querySelector('[data-drag-section="files"]')!, document.querySelector('[data-drop="end:outputs"]')!);
+      expect(outputTree()).toEqual(['o1', ['files', 'o2', 'o3']]);
+
+      // An output dropped among the inputs, or an input among the outputs, goes nowhere.
+      drag(row('o1'), row('w'));
+      drag(row('s'), row('o2'));
+      drag(row('s'), document.querySelector('[data-drop="end:outputs"]')!);
+      expect(outputTree()).toEqual(['o1', ['files', 'o2', 'o3']]);
+      expect(tree()).toEqual(['s', ['size', 'w', 'h']]);
+    });
   });
 
   it('unmerges a section from the tree', () => {
