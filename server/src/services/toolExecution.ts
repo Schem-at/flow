@@ -1,47 +1,33 @@
-import sharp from "sharp";
+/**
+ * Tool execution adapter (remote-tools design §9).
+ *
+ * Delegates compilation, Format-3 input validation (with Nucleation's live
+ * block catalog), Release-profile DCE/folding, and Psychoscript VM execution
+ * to the unified `flowExecutor.ts`, then encodes §9 `ToolOutputEntry[]`
+ * (and optional legacy `output` for POST /api/execute/tool).
+ */
 import {
-    compileFlow,
-    createDefaultRegistry,
     encodePng,
     exportSchematicBytes,
-    hashFlow,
-    SynthaseService,
     toolOutputPorts,
-    validateInputs,
     type SchematicExportFormat,
     type ToolOutputPort,
 } from "@flow/core";
+import {
+    createServerExecutionContext,
+    DEFAULT_MAX_OUTPUT_BYTES,
+    executeFlowCore,
+    FlowExecutionError,
+    isNativeSchematicLike,
+    toBytes,
+} from "./flowExecutor.js";
 import {
     ToolRunError,
     type ToolOutputEntry,
     type ToolRunResult,
 } from "./toolJobs.js";
 
-export const MAX_TOOL_OUTPUT_BYTES = 20 * 1024 * 1024;
-
-// Worker-scoped immutable caches: safe to share across pooled jobs because
-// folded source depends only on the tool graph, and per-node runtime memoization
-// is disabled (`useNodeCache: false`) so zero user data ever crosses jobs.
-const sharedRegistry = createDefaultRegistry();
-const MAX_FOLDED_TOOLS = 32;
-const foldedToolCache = new Map<string, string>();
-
-function getCompiledToolSource(graph: any): string {
-    const key = hashFlow(graph);
-    const hit = foldedToolCache.get(key);
-    if (hit) {
-        foldedToolCache.delete(key);
-        foldedToolCache.set(key, hit);
-        return hit;
-    }
-    const source = compileFlow(graph).source;
-    foldedToolCache.set(key, source);
-    if (foldedToolCache.size > MAX_FOLDED_TOOLS) {
-        const oldest = foldedToolCache.keys().next().value;
-        if (oldest !== undefined) foldedToolCache.delete(oldest);
-    }
-    return source;
-}
+export const MAX_TOOL_OUTPUT_BYTES = DEFAULT_MAX_OUTPUT_BYTES;
 
 export interface ExecuteToolOptions {
     /** Legacy: serialize the whole result generically into `legacy`. */
@@ -52,11 +38,31 @@ export interface ExecuteToolOptions {
     onProgress?: (fraction: number, message?: string) => void;
 }
 
-/** Runtime phases own 0..0.1 and 0.9..1; the graph's own progress maps into 0.1..0.9. */
-const EXECUTE_FROM = 0.1,
-    EXECUTE_SPAN = 0.8;
+function mapCoreError(error: unknown): ToolRunError {
+    if (error instanceof ToolRunError) return error;
+    if (error instanceof FlowExecutionError) {
+        switch (error.code) {
+            case "INVALID_INPUT":
+            case "INVALID_FLOW_FORMAT":
+                return new ToolRunError("validation", error.message);
+            case "EXECUTION_TIMEOUT":
+                return new ToolRunError("timeout", error.message);
+            case "OUTPUT_TOO_LARGE":
+                return new ToolRunError("output_too_large", error.message);
+            case "COMPILE_ERROR":
+                return new ToolRunError("execution_failed", `The tool graph does not compile: ${error.message}`);
+            default:
+                return new ToolRunError("execution_failed", error.message);
+        }
+    }
+    const message = (error as Error)?.message ?? "Tool execution failed.";
+    return new ToolRunError(
+        /time\s*(?:out|limit)|timed?\s*out/i.test(message) ? "timeout" : "execution_failed",
+        message,
+    );
+}
 
-/** Called inside the one-shot execution worker, never on the HTTP thread. */
+/** Called inside the execution worker, never on the HTTP thread. */
 export async function executeTool(
     graph: any,
     inputs: Record<string, unknown>,
@@ -65,106 +71,36 @@ export async function executeTool(
 ): Promise<ToolRunResult> {
     const opts: ExecuteToolOptions =
         typeof options === "boolean" ? { general: options } : options;
-    const report = (fraction: number, message?: string) => {
-        try {
-            opts.onProgress?.(fraction, message);
-        } catch {
-            /* progress is best-effort */
-        }
-    };
 
-    report(0.01, "Starting runtime");
-    const context = await sharedRegistry.createContext({
-        kind: "node",
-        skinProfiles: opts.skinProfiles,
-        progressCallback: (message, percent) => {
-            if (typeof percent !== "number" || !Number.isFinite(percent))
-                return;
-            const f = Math.max(0, Math.min(100, percent)) / 100;
-            report(EXECUTE_FROM + EXECUTE_SPAN * f, message);
-        },
-        decodeImage: async (bytes, width) => {
-            const image = sharp(bytes, { limitInputPixels: 67108864 });
-            const meta = await image.metadata();
-            if (
-                !["png", "jpeg", "webp"].includes(meta.format ?? "") ||
-                !meta.width ||
-                !meta.height
-            )
-                throw new Error("Unsupported image.");
-            const w = width ?? meta.width,
-                h = Math.max(1, Math.round((w * meta.height) / meta.width));
-            if (w * h > 262144)
-                throw new Error(
-                    "The image is too tall at this width. Reduce the width or crop it.",
-                );
-            const result = await image
-                .resize(w, h, { fit: "fill" })
-                .ensureAlpha()
-                .raw()
-                .toBuffer({ resolveWithObject: true });
-            return {
-                width: result.info.width,
-                height: result.info.height,
-                data: new Uint8Array(result.data),
-            };
-        },
-    });
-    // Community computation cannot inherit the server's platform upload token.
-    context.Schemati = {
-        ...(context.Schemati as object),
-        uploadSchematic: () => {
-            throw new Error(
-                "Upload results using the explicit sharing action.",
-            );
-        },
-    };
-
-    report(0.04, "Compiling graph");
-    let source: string;
+    let core;
     try {
-        source = getCompiledToolSource(graph);
-    } catch (error) {
-        throw new ToolRunError(
-            "execution_failed",
-            `The tool graph does not compile: ${(error as Error).message}`,
+        core = await executeFlowCore(
+            {
+                flow: graph,
+                inputs,
+                timeout,
+                strictInputs: false,
+                profile: "release",
+                trace: false,
+                skinProfiles: opts.skinProfiles,
+                onProgress: opts.onProgress,
+            },
+            { returnRawOutputs: true, skipSerialize: true },
         );
-    }
-
-    report(0.06, "Checking inputs");
-    let values: Record<string, unknown>;
-    try {
-        values = validateInputs(graph, inputs);
     } catch (error) {
-        throw new ToolRunError("validation", (error as Error).message);
+        throw mapCoreError(error);
     }
 
-    report(EXECUTE_FROM, "Running");
-    const service = new SynthaseService(context);
-    const result = await service.executeScript(source, values, {
-        timeout,
-        useNodeCache: false,
-    });
-    if (!result.success) {
-        const message = result.error?.message ?? "Tool execution failed.";
-        throw new ToolRunError(
-            /time\s*(?:out|limit)|timed?\s*out/i.test(message) ? "timeout" : "execution_failed",
-            message,
-        );
-    }
-
-    report(0.92, "Encoding outputs");
+    const rawOutputs = core.rawOutputs ?? {};
+    const values = core.validatedInputs;
+    const context = await createServerExecutionContext({ skinProfiles: opts.skinProfiles });
     const blocks = context.Blocks as any;
-    const outputs = serializeToolOutputs(
-        graph,
-        (result.result ?? {}) as Record<string, unknown>,
-        values,
-        blocks,
-    );
+
+    const outputs = serializeToolOutputs(graph, rawOutputs, values, blocks);
     const legacy = opts.general
-        ? serializeGeneric(result.result)
-        : legacySchematic(result.result, values, blocks);
-    report(0.99, "Done");
+        ? serializeGeneric(rawOutputs)
+        : legacySchematic(rawOutputs, values, blocks);
+
     return { outputs, legacy };
 }
 
@@ -180,37 +116,10 @@ const IMAGE_FORMATS: Record<string, string> = {
 };
 const TEXT_FORMATS = new Set(["txt", "md", "csv", "mcfunction", "svg"]);
 
-function isSchematic(value: any): boolean {
-    const raw = value?.native ?? value;
-    return (
-        !!raw &&
-        typeof raw === "object" &&
-        (typeof raw.toSchematicB64 === "function" ||
-            typeof raw.to_schematic === "function")
-    );
-}
-
 function base64(bytes: Uint8Array): string {
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
         "base64",
     );
-}
-
-/** Uint8Array, or the numeric-keyed object a Uint8Array becomes across a structured-clone/JSON hop. */
-function toBytes(value: unknown): Uint8Array | null {
-    if (value instanceof Uint8Array) return value;
-    if (value instanceof ArrayBuffer) return new Uint8Array(value);
-    if (ArrayBuffer.isView(value))
-        return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-    if (value && typeof value === "object") {
-        const keys = Object.keys(value);
-        if (keys.length && keys.every((k, i) => k === String(i))) {
-            const values = Object.values(value as Record<string, unknown>);
-            if (values.every((v) => typeof v === "number"))
-                return Uint8Array.from(values as number[]);
-        }
-    }
-    return null;
 }
 
 function schematicFormat(
@@ -243,7 +152,7 @@ function serializeOne(
     blocks: any,
 ): ToolOutputEntry | null {
     if (value === undefined || value === null) return null;
-    if (isSchematic(value)) {
+    if (isNativeSchematicLike(value)) {
         const format = schematicFormat(port, values, graph);
         try {
             const bytes = exportSchematicBytes(value, format as SchematicExportFormat);
@@ -282,7 +191,6 @@ function serializeOne(
             if (IMAGE_FORMATS[format]) return entry(name, "image", IMAGE_FORMATS[format], data);
             if (format === "json") return entry(name, "json", "json", data);
             if (TEXT_FORMATS.has(format)) return entry(name, "text", format === "md" ? "txt" : format === "svg" ? "txt" : format, data);
-            // Other binary formats (glb, …) have no output kind yet.
             return null;
         }
     }
@@ -294,7 +202,6 @@ function serializeOne(
     try {
         return entry(name, "json", "json", Buffer.from(JSON.stringify(serializeGeneric(value))).toString("base64"));
     } catch {
-        // Native editor-only values (animations, simulations …) are previews, not API outputs.
         return null;
     }
 }
@@ -332,7 +239,7 @@ export function serializeToolOutputs(
 
 function legacySchematic(result: any, values: Record<string, unknown>, blocks: any) {
     const schematic = result?.schematic;
-    if (!schematic || !isSchematic(schematic)) return null;
+    if (!schematic || !isNativeSchematicLike(schematic)) return null;
     return {
         ...blocks.export(schematic, values.format === "litematic" ? "litematic" : "schem"),
         metadata: {

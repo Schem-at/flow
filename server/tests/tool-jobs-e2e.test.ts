@@ -161,7 +161,7 @@ describe('official tools through POST/GET /api/tool-jobs (real Workers)', () => 
 });
 
 describe('runaway graphs', () => {
-  const runaway = { nodes: [
+  const runaway = { format: 3, nodes: [
     { id: 'spin', type: 'code', data: { label: 'spin', code: 'function generate(): { schematic: Schematic } { while (true) {} }', contract: { inputs: {}, outputs: { schematic: { kind: 'schematic' } } } } },
     { id: 'out', type: 'output', data: { label: 'schematic', dataType: 'schematic' } },
   ], edges: [{ id: 'e', source: 'spin', sourceHandle: 'schematic', target: 'out', targetHandle: 'input' }], metadata: { tool: { timeout: 1, runtime: 'any' } } };

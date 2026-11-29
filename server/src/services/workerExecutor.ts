@@ -24,7 +24,6 @@ export type {
   ExecutionWorkerRequest,
   ExecutionWorkerEvent,
   FlowWorkerResult,
-  FlowOutputEntry,
   ScriptWorkerResult,
 } from '../worker/execution.worker.js';
 
@@ -397,6 +396,10 @@ export async function runInExecutionWorker<T>(
   if (request.kind === 'tool' && !request.skinProfiles) {
     const { prefetchSkinProfiles } = await import('./skinPrefetch.js');
     const skinProfiles = await prefetchSkinProfiles(request.graph, request.inputs ?? {}, options.signal);
+    if (skinProfiles) request = { ...request, skinProfiles };
+  } else if (request.kind === 'flow' && !request.skinProfiles && typeof request.flow === 'object' && !(request.flow instanceof Uint8Array)) {
+    const { prefetchSkinProfiles } = await import('./skinPrefetch.js');
+    const skinProfiles = await prefetchSkinProfiles(request.flow, request.inputs ?? {}, options.signal);
     if (skinProfiles) request = { ...request, skinProfiles };
   }
   if (process.env.TOOLS_ISOLATED_JOB !== '1' && process.env.TOOLS_BACKEND_ENABLED === 'true') {

@@ -246,13 +246,27 @@ export interface Run {
   nodeResults?: Record<string, NodeRunResult>;
   logs?: RunLog[];
   executionTimeMs?: number;
+  stats?: RunExecutionStats;
+}
+
+export interface RunExecutionStats {
+  compileMs: number;
+  runMs: number;
+  totalMs: number;
+  nodeCount: number;
+  hash: string;
+  profile: 'release' | 'interactive';
+  aotHit: boolean;
+  prunedNodes: number;
 }
 
 export interface RunArtifact {
   id: string;
   name: string;
   type: 'schematic' | 'image' | 'data' | 'file';
-  format: string;         // 'litematic', 'png', 'json', etc.
+  format: string;         // 'schem', 'litematic', 'png', 'ngrd', 'zip', 'json', etc.
+  filename?: string;      // Suggested filename (e.g. 'schematic.schem')
+  mimeType?: string;      // MIME type for download
   size: number;           // Size in bytes
   data?: string;          // Base64 encoded (only for small artifacts)
   url?: string;           // URL for large artifacts
@@ -301,6 +315,10 @@ export interface ExecuteOptions {
   async?: boolean;       // Return immediately with run ID
   webhook?: string;      // URL to POST result when complete
   tags?: string[];       // Custom tags for the run
+  trace?: boolean;       // Include per-node trace & timings (default false)
+  profile?: 'release' | 'interactive'; // Compile profile override
+  format?: 'schem' | 'litematic' | 'mcstructure' | 'snapshot' | 'zip'; // Output format override
+  strictInputs?: boolean; // Reject unknown input keys (default true)
 }
 
 /**
@@ -312,6 +330,9 @@ export interface ExecuteFlowResponse {
   status: RunStatus;
   outputs?: Record<string, unknown>;
   artifacts?: RunArtifact[];
+  logs?: RunLog[];
+  nodeResults?: Record<string, NodeRunResult>;
+  stats?: RunExecutionStats;
   executionTimeMs?: number;
   error?: RunError;
 }
@@ -374,12 +395,14 @@ export const ApiErrorCodes = {
   // Flow errors
   FLOW_NOT_FOUND: 'FLOW_NOT_FOUND',
   FLOW_NOT_ENABLED: 'FLOW_NOT_ENABLED',
+  INVALID_FLOW_FORMAT: 'INVALID_FLOW_FORMAT',
   INVALID_INPUT: 'INVALID_INPUT',
   
   // Execution errors
   EXECUTION_FAILED: 'EXECUTION_FAILED',
   EXECUTION_TIMEOUT: 'EXECUTION_TIMEOUT',
   EXECUTION_CANCELLED: 'EXECUTION_CANCELLED',
+  OUTPUT_TOO_LARGE: 'OUTPUT_TOO_LARGE',
   
   // Run errors
   RUN_NOT_FOUND: 'RUN_NOT_FOUND',

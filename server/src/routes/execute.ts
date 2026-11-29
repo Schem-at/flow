@@ -1,17 +1,23 @@
 /**
  * Execution API routes
  *
- * User code (scripts and flows) is NEVER executed on the main server thread:
- * every execution runs in a one-shot Bun worker via runInExecutionWorker,
- * which hard-kills the worker on timeout or failure.
+ * User code (scripts and Format-3 flows) is NEVER executed on the main server
+ * thread: every execution runs inside a killable Bun worker via
+ * `runInExecutionWorker` using the unified Psychoscript + Release AOT pipeline.
  */
 
 import { Hono } from 'hono';
 import { eq } from 'drizzle-orm';
-import { db, flows, executions, schematics, type NewExecution, type NewSchematic } from '../db/index.js';
-import type { FlowData } from '@flow/core';
-import { assertFlowFormat } from '@flow/core';
-import { getFoldedFlow } from '../services/flowFolding.js';
+import {
+  db,
+  flows,
+  executions,
+  schematics,
+  type NewExecution,
+  type NewSchematic,
+} from '../db/index.js';
+import type { CompileProfile, FlowData, FlowLike, SchematicExportFormat } from '@flow/core';
+import { FlowExecutionError, parseServerFlow } from '../services/flowExecutor.js';
 import { parseToolTimeoutMs, QueueFullError, toolJobStore } from '../services/toolJobs.js';
 import {
   runInExecutionWorker,
@@ -51,173 +57,238 @@ executeRouter.post('/tool', async (c) => {
   c.req.raw.signal.addEventListener('abort', cancel, { once: true });
   try {
     const job = await store.wait(id);
-    if (job.status === 'done') return c.json({ success: true, output: store.legacyOutput(id), outputs: job.outputs });
-    return c.json({ success: false, error: job.error?.message ?? 'Tool execution failed.', code: job.error?.code ?? 'execution_failed' }, 422);
-  } finally { c.req.raw.signal.removeEventListener('abort', cancel); }
+    if (job.status === 'done') {
+      return c.json({ success: true, output: store.legacyOutput(id), outputs: job.outputs });
+    }
+    return c.json(
+      {
+        success: false,
+        error: job.error?.message ?? 'Tool execution failed.',
+        code: job.error?.code ?? 'execution_failed',
+      },
+      422,
+    );
+  } finally {
+    c.req.raw.signal.removeEventListener('abort', cancel);
+  }
 });
 
 /**
- * POST /api/execute - Execute a flow (JSON body)
+ * POST /api/execute - Execute a Format-3 flow (JSON `flowData`, saved `flowId`,
+ * or `.flow` ZIP bundle via `application/zip` or base64 `bundle`).
  */
 executeRouter.post('/', async (c) => {
   try {
-    const body = await c.req.json();
-    const { flowData, flowId } = body;
-    /** Escape hatch / benchmarking: `fold: false` forces the per-node engine. */
-    const foldEnabled = body.fold !== false;
+    const contentType = (c.req.header('content-type') || '').toLowerCase();
+    let flowSource: FlowLike | Uint8Array | undefined;
+    let inputs: Record<string, unknown> | undefined;
+    let timeout = 60_000;
+    let trace = false;
+    let profile: CompileProfile | undefined;
+    let outputFormat: SchematicExportFormat | undefined;
+    let strictInputs = true;
+    let savedFlowId: string | undefined;
+
+    if (
+      contentType.includes('application/zip') ||
+      contentType.includes('application/octet-stream')
+    ) {
+      flowSource = new Uint8Array(await c.req.arrayBuffer());
+      trace = c.req.query('trace') === 'true' || c.req.query('trace') === '1';
+      const fmt = c.req.query('format');
+      if (fmt === 'schem' || fmt === 'litematic' || fmt === 'mcstructure' || fmt === 'snapshot') {
+        outputFormat = fmt;
+      }
+    } else {
+      const body = await c.req.json();
+      const { flowData, flowId, bundle } = body;
+      inputs = body.inputs;
+      if (typeof body.timeout === 'number' && Number.isFinite(body.timeout) && body.timeout > 0) {
+        timeout = Math.min(body.timeout, 300_000);
+      }
+      trace = Boolean(body.trace);
+      if (body.profile === 'release' || body.profile === 'interactive') {
+        profile = body.profile;
+      }
+      if (
+        body.format === 'schem' ||
+        body.format === 'litematic' ||
+        body.format === 'mcstructure' ||
+        body.format === 'snapshot'
+      ) {
+        outputFormat = body.format;
+      }
+      if (body.strictInputs === false) strictInputs = false;
+
+      if (flowData) {
+        flowSource = flowData;
+      } else if (typeof bundle === 'string') {
+        flowSource = new Uint8Array(Buffer.from(bundle, 'base64'));
+      } else if (flowId) {
+        const storedFlow = await db.select().from(flows).where(eq(flows.id, flowId)).get();
+        if (!storedFlow) {
+          return c.json({ success: false, error: 'Flow not found' }, 404);
+        }
+        savedFlowId = storedFlow.id;
+        flowSource = JSON.parse(storedFlow.jsonContent);
+      } else {
+        return c.json(
+          { success: false, error: 'Either flowData, flowId, or a .flow bundle is required' },
+          400,
+        );
+      }
+    }
 
     let flow: FlowData;
-
-    // Either use provided flowData or load from database
-    if (flowData) {
-      flow = flowData;
-    } else if (flowId) {
-      const storedFlow = await db.select().from(flows).where(eq(flows.id, flowId)).get();
-      if (!storedFlow) {
-        return c.json({ success: false, error: 'Flow not found' }, 404);
-      }
-      flow = JSON.parse(storedFlow.jsonContent);
-    } else {
-      return c.json({ success: false, error: 'Either flowData or flowId is required' }, 400);
-    }
-
-    // Only format 3 documents are executable; older flows have to be ported.
     try {
-      assertFlowFormat(flow);
+      flow = parseServerFlow(flowSource!);
     } catch (error) {
-      return c.json({ success: false, error: (error as Error).message }, 400);
-    }
-
-    // Create execution record
-    const executionId = crypto.randomUUID();
-    const now = new Date();
-
-    const newExecution: NewExecution = {
-      id: executionId,
-      flowId: flow.id,
-      status: 'running',
-      startedAt: now,
-    };
-
-    await db.insert(executions).values(newExecution);
-
-    // Track logs streamed from the worker
-    const timeout = 60000;
-    const logs: string[] = [];
-
-    // Fold the graph into a single script (cached by content hash) — the
-    // worker falls back to the per-node engine if folding was skipped/fails.
-    const fold = foldEnabled
-      ? getFoldedFlow(flow)
-      : { folded: null, cached: false, reason: 'disabled by request' as const };
-    if (fold.folded) {
-      logs.push(
-        `⚡ Folded flow ${fold.folded.hash} (${fold.cached ? 'cache hit' : 'compiled'}, ${fold.folded.nodeOrder.length} blocks)`
+      return c.json(
+        {
+          success: false,
+          code: error instanceof FlowExecutionError ? error.code : 'INVALID_FLOW_FORMAT',
+          error: (error as Error).message,
+        },
+        400,
       );
-    } else if (fold.reason) {
-      logs.push(`ℹ Folding skipped: ${fold.reason} — using per-node engine`);
     }
 
+    const executionId = crypto.randomUUID();
+    const persistExecution = Boolean(savedFlowId);
+    if (persistExecution) {
+      const newExecution: NewExecution = {
+        id: executionId,
+        flowId: savedFlowId!,
+        status: 'running',
+        startedAt: new Date(),
+      };
+      await db.insert(executions).values(newExecution);
+    }
+
+    const logs: string[] = [];
     let result: FlowWorkerResult;
     try {
       result = await runInExecutionWorker<FlowWorkerResult>(
         {
           kind: 'flow',
-          flow,
+          flow: flowSource instanceof Uint8Array ? flowSource : flow,
+          inputs,
           timeout,
-          folded: fold.folded
-            ? {
-                source: fold.folded.source,
-                hash: fold.folded.hash,
-                nodeOrder: fold.folded.nodeOrder,
-              }
-            : undefined,
-          inputs: (body as { inputs?: Record<string, unknown> }).inputs,
+          strictInputs,
+          trace,
+          profile,
+          outputFormat,
         },
         {
           timeoutMs: timeout + EXECUTION_WORKER_GRACE_MS,
           onEvent: (event) => {
-            const payload = event.payload as Record<string, any>;
-            switch (event.event) {
-              case 'node:start':
-                logs.push(`▶ Node ${payload.nodeId} started`);
-                break;
-              case 'node:finish':
-                logs.push(`✓ Node ${payload.nodeId} finished`);
-                break;
-              case 'node:error':
-                logs.push(`✗ Node ${payload.nodeId} error: ${payload.error?.message}`);
-                break;
-              case 'progress':
-                logs.push(`📊 ${payload.message}`);
-                break;
-              // 'log' entries are already echoed to the server console by the worker
+            const payload = event.payload as Record<string, unknown>;
+            if (event.event === 'log') {
+              logs.push(`[${payload.level ?? 'info'}] ${payload.message ?? ''}`);
+            } else if (event.event === 'progress' && payload.message) {
+              logs.push(`${payload.message}`);
             }
           },
-        }
+        },
       );
     } catch (error) {
-      // Worker crash, hard timeout, or kill — record the failure and rethrow
-      // to preserve the route's 500 error contract.
       const err = error as Error;
-      await db.update(executions)
-        .set({
-          status: 'error',
-          completedAt: new Date(),
-          error: err.message,
-        })
-        .where(eq(executions.id, executionId));
+      if (persistExecution) {
+        await db
+          .update(executions)
+          .set({ status: 'error', completedAt: new Date(), error: err.message })
+          .where(eq(executions.id, executionId));
+      }
       throw err;
     }
 
-    // Update execution record
-    await db.update(executions)
-      .set({
-        status: result.status,
-        completedAt: new Date(),
-        result: JSON.stringify(result.resultSnapshot),
-        error: result.status === 'error' ? result.errorNode?.message ?? null : null,
-      })
-      .where(eq(executions.id, executionId));
+    const dbStatus =
+      result.status === 'completed'
+        ? 'completed'
+        : result.status === 'cancelled'
+          ? 'cancelled'
+          : 'error';
 
-    // Save any generated schematics and build serializable outputs
-    // (binary conversion already happened inside the worker)
-    const processedOutputs: Record<string, unknown> = {};
-    for (const output of result.outputs) {
-      if ((output.kind === 'schem' || output.kind === 'binary') && output.base64) {
-        const schematicId = crypto.randomUUID();
+    if (persistExecution) {
+      await db
+        .update(executions)
+        .set({
+          status: dbStatus,
+          completedAt: new Date(),
+          result: JSON.stringify({ outputs: result.outputs, stats: result.stats }),
+          error: result.error?.message ?? null,
+        })
+        .where(eq(executions.id, executionId));
+    }
+
+    // Build response outputs (keeping base64 schematic/binary payload on `result`
+    // for backward-compatible callers while also returning clean `artifacts` + `stats`).
+    const processedOutputs: Record<string, unknown> = { ...result.outputs };
+    for (const art of result.artifacts) {
+      if (art.type === 'schematic' && persistExecution) {
         const newSchematic: NewSchematic = {
-          id: schematicId,
-          name: output.key,
-          flowId: flow.id,
+          id: crypto.randomUUID(),
+          name: art.name,
+          flowId: savedFlowId!,
           executionId,
-          format: 'schem',
-          data: output.base64,
+          format: art.format,
+          data: art.base64,
           createdAt: new Date(),
         };
         await db.insert(schematics).values(newSchematic);
-        processedOutputs[output.key] = {
-          format: output.kind === 'schem' ? 'schem' : 'binary',
-          data: output.base64,
-          metadata: {
-            name: output.key,
-            fileSize: output.size,
-          },
-        };
-      } else {
-        processedOutputs[output.key] = output.value;
       }
+      processedOutputs[art.name] = {
+        format: art.format,
+        data: art.base64,
+        metadata: {
+          name: art.name,
+          filename: art.filename,
+          mimeType: art.mimeType,
+          fileSize: art.size,
+        },
+      };
     }
 
-    return c.json({
-      success: result.status === 'completed',
-      executionId,
-      status: result.status,
-      logs,
-      result: processedOutputs,
-      executionTime: result.endTime ? result.endTime - result.startTime : null,
-    });
+    const allLogs =
+      result.logs.length > 0
+        ? result.logs.map((l) => `[${l.level}] ${l.message}`)
+        : logs;
 
+    const statusCode =
+      result.status === 'completed'
+        ? 200
+        : result.error?.code === 'INVALID_INPUT' || result.error?.code === 'INVALID_FLOW_FORMAT'
+          ? 400
+          : result.status === 'timeout'
+            ? 408
+            : result.error?.code === 'OUTPUT_TOO_LARGE'
+              ? 413
+              : 500;
+
+    return c.json(
+      {
+        success: result.status === 'completed',
+        executionId,
+        status: result.status,
+        logs: allLogs,
+        result: processedOutputs,
+        outputs: result.outputs,
+        artifacts: result.artifacts.map((a) => ({
+          name: a.name,
+          type: a.type,
+          format: a.format,
+          filename: a.filename,
+          mimeType: a.mimeType,
+          size: a.size,
+          data: a.base64,
+        })),
+        ...(result.nodeResults ? { nodeResults: result.nodeResults } : {}),
+        ...(result.stats ? { stats: result.stats } : {}),
+        executionTime: result.endTime - result.startTime,
+        ...(result.error ? { error: result.error.message, code: result.error.code } : {}),
+      },
+      statusCode,
+    );
   } catch (error) {
     const err = error as Error;
     console.error('Execution error:', err);
@@ -226,7 +297,7 @@ executeRouter.post('/', async (c) => {
 });
 
 /**
- * POST /api/execute/script - Execute a single script (not a full flow)
+ * POST /api/execute/script - Execute a single Psychoscript snippet
  */
 executeRouter.post('/script', async (c) => {
   try {
@@ -237,21 +308,10 @@ executeRouter.post('/script', async (c) => {
       return c.json({ success: false, error: 'Code is required' }, 400);
     }
 
-    console.log('[Execute] Running script with inputs:', inputs);
-
-    // Execute in a killable one-shot worker. Schematic outputs are already
-    // converted to base64 inside the worker.
     const result = await runInExecutionWorker<ScriptWorkerResult>(
       { kind: 'script', code, inputs, timeout },
-      { timeoutMs: timeout + EXECUTION_WORKER_GRACE_MS }
+      { timeoutMs: timeout + EXECUTION_WORKER_GRACE_MS },
     );
-
-    console.log('[Execute] Result:', {
-      success: result.success,
-      hasSchematic: result.hasSchematic,
-      resultKeys: result.result ? Object.keys(result.result) : [],
-      schematicKeys: result.schematics ? Object.keys(result.schematics) : [],
-    });
 
     return c.json({
       success: result.success,
@@ -261,7 +321,6 @@ executeRouter.post('/script', async (c) => {
       executionTime: result.executionTime,
       error: result.error,
     });
-
   } catch (error) {
     const err = error as Error;
     console.error('Script execution error:', err);
@@ -270,7 +329,7 @@ executeRouter.post('/script', async (c) => {
 });
 
 /**
- * POST /api/execute/validate - Validate a script
+ * POST /api/execute/validate - Validate a Psychoscript snippet
  */
 executeRouter.post('/validate', async (c) => {
   try {
@@ -281,8 +340,6 @@ executeRouter.post('/validate', async (c) => {
       return c.json({ success: false, error: 'Code is required' }, 400);
     }
 
-    // Validation may evaluate user code (module import for IO schema), so it
-    // also runs in a killable worker, never on the main thread.
     const validation = await runInExecutionWorker<{
       valid: boolean;
       io?: unknown;
@@ -297,7 +354,6 @@ executeRouter.post('/validate', async (c) => {
       dependencies: validation.dependencies,
       error: validation.error,
     });
-
   } catch (error) {
     const err = error as Error;
     console.error('Validation error:', err);
@@ -311,18 +367,14 @@ executeRouter.post('/validate', async (c) => {
 executeRouter.get('/executions', async (c) => {
   try {
     const flowId = c.req.query('flowId');
-
-    let query = db.select().from(executions);
-
-    if (flowId) {
-      query = query.where(eq(executions.flowId, flowId)) as typeof query;
-    }
-
-    const results = await query;
+    const base = db.select().from(executions);
+    const results = flowId
+      ? await base.where(eq(executions.flowId, flowId))
+      : await base;
 
     return c.json({
       success: true,
-      executions: results.map(e => ({
+      executions: results.map((e) => ({
         ...e,
         result: e.result ? JSON.parse(e.result) : null,
       })),
@@ -345,8 +397,8 @@ executeRouter.get('/executions/:id', async (c) => {
       return c.json({ success: false, error: 'Execution not found' }, 404);
     }
 
-    // Also get any associated schematics
-    const schematicResults = await db.select()
+    const schematicResults = await db
+      .select()
       .from(schematics)
       .where(eq(schematics.executionId, id));
 

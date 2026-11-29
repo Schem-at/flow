@@ -1,11 +1,18 @@
 /**
- * Flow folding cache — compile a flow graph into a single script ONCE per
- * content hash and reuse it across requests. Compilation is pure string
- * transformation (no user code runs), so it's safe on the main thread; the
- * folded script itself still executes inside the killable worker.
+ * Flow compilation cache — compiles a Format-3 flow graph ONCE per
+ * (structureHash, profile, trace) tuple using `@flow/core`'s Release profile
+ * (DCE + static constant folding + direct `functionCode`) by default.
+ *
+ * Pure string/AST transformation (no user code runs), safe on the main thread.
  */
 
-import { compileFlow, hashFlow, type CompiledFlow, type FlowLike } from '@flow/core';
+import {
+  compileFlow,
+  hashFlowStructure,
+  type CompileProfile,
+  type CompiledFlow,
+  type FlowLike,
+} from '@flow/core';
 
 const MAX_ENTRIES = 100;
 const cache = new Map<string, CompiledFlow>();
@@ -13,29 +20,34 @@ const cache = new Map<string, CompiledFlow>();
 export interface FoldOutcome {
   folded: CompiledFlow | null;
   cached: boolean;
-  /** Why folding was skipped (falls back to per-node engine execution). */
   reason?: string;
 }
 
-export function getFoldedFlow(flow: FlowLike): FoldOutcome {
+export function getFoldedFlow(
+  flow: FlowLike,
+  options: { profile?: CompileProfile; trace?: boolean } = {},
+): FoldOutcome {
+  const trace = Boolean(options.trace);
+  const profile: CompileProfile = options.profile ?? (trace ? 'interactive' : 'release');
+
   let hash: string;
   try {
-    hash = hashFlow(flow);
+    hash = hashFlowStructure(flow);
   } catch (error) {
     return { folded: null, cached: false, reason: (error as Error).message };
   }
 
-  const hit = cache.get(hash);
+  const key = `${hash}:${profile}:${trace ? 1 : 0}`;
+  const hit = cache.get(key);
   if (hit) {
-    // LRU refresh
-    cache.delete(hash);
-    cache.set(hash, hit);
+    cache.delete(key);
+    cache.set(key, hit);
     return { folded: hit, cached: true };
   }
 
   try {
-    const folded = compileFlow(flow);
-    cache.set(hash, folded);
+    const folded = compileFlow(flow, { profile, trace });
+    cache.set(key, folded);
     if (cache.size > MAX_ENTRIES) {
       cache.delete(cache.keys().next().value!);
     }

@@ -1,38 +1,52 @@
 /**
  * API Execution Service
- * Handles flow execution with run tracking, TTL, and cleanup
+ * Handles Format-3 flow execution with run tracking, typed artifacts,
+ * Release-profile AOT compilation, TTL expiration, and cancellation.
  */
 
-import { eq, and, lt, inArray } from 'drizzle-orm';
-import { 
-  db, 
-  flows, 
-  flowApis, 
-  runs, 
+import { eq, and, lt, inArray, desc } from 'drizzle-orm';
+import {
+  db,
+  runs,
   runArtifacts,
   type NewRun,
   type NewRunArtifact,
   type RunRecord,
 } from '../db/index.js';
-import type { FlowData } from '@flow/core';
-import { fieldOf, isFieldNode } from '@flow/core';
-import { getFoldedFlow } from './flowFolding.js';
+import type { FlowData, FlowLike, SchematicExportFormat } from '@flow/core';
 import type {
   Run,
   RunStatus,
   RunError,
   RunArtifact,
+  RunExecutionStats,
   NodeRunResult,
   RunLog,
   ExecuteOptions,
 } from 'shared';
-
+import { mimeForFormat, parseServerFlow } from './flowExecutor.js';
 import {
   runInExecutionWorker,
   ExecutionCancelledError,
   EXECUTION_WORKER_GRACE_MS,
   type FlowWorkerResult,
 } from './workerExecutor.js';
+
+export type ExecuteFlowServiceOptions = ExecuteOptions & {
+  runId?: string;
+  apiKeyId?: string;
+  clientIp?: string;
+  userAgent?: string;
+  flowApiId?: string;
+  /** Skip SQLite persistence (for stateless ad-hoc runs). */
+  ephemeral?: boolean;
+};
+
+const SCHEMATIC_FORMATS = new Set<string>(['schem', 'litematic', 'mcstructure', 'snapshot']);
+
+function normalizeSchematicFormat(fmt?: string): SchematicExportFormat | undefined {
+  return fmt && SCHEMATIC_FORMATS.has(fmt) ? (fmt as SchematicExportFormat) : undefined;
+}
 
 /**
  * Service for executing flows and managing runs
@@ -42,6 +56,8 @@ export class ExecutionService {
   private cleanupInterval: ReturnType<typeof setInterval> | null = null;
   /** Kill switches for in-flight runs (terminates the execution worker). */
   private activeKills = new Map<string, () => void>();
+  /** Ephemeral per-run stats cache (not stored as separate DB column to keep schema backward-compatible). */
+  private runStats = new Map<string, RunExecutionStats>();
 
   private constructor() {}
 
@@ -52,9 +68,7 @@ export class ExecutionService {
     return ExecutionService.instance;
   }
 
-  /**
-   * Start the cleanup scheduler for expired runs
-   */
+  /** Start the cleanup scheduler for expired runs */
   startCleanupScheduler(intervalMs: number = 60000) {
     if (this.cleanupInterval) {
       clearInterval(this.cleanupInterval);
@@ -63,14 +77,12 @@ export class ExecutionService {
     this.cleanupInterval = setInterval(() => {
       this.cleanupExpiredRuns().catch(console.error);
     }, intervalMs);
+    (this.cleanupInterval as { unref?: () => void }).unref?.();
 
-    // Run once immediately
     this.cleanupExpiredRuns().catch(console.error);
   }
 
-  /**
-   * Stop the cleanup scheduler
-   */
+  /** Stop the cleanup scheduler */
   stopCleanupScheduler() {
     if (this.cleanupInterval) {
       clearInterval(this.cleanupInterval);
@@ -78,32 +90,28 @@ export class ExecutionService {
     }
   }
 
-  /**
-   * Clean up expired runs and their artifacts
-   */
+  /** Clean up expired runs and their artifacts */
   async cleanupExpiredRuns(): Promise<number> {
     const now = new Date();
-    
-    // Find expired runs
-    const expiredRuns = await db.select({ id: runs.id })
+    const expiredRuns = await db
+      .select({ id: runs.id })
       .from(runs)
       .where(
         and(
           lt(runs.expiresAt, now),
-          inArray(runs.status, ['completed', 'failed', 'cancelled', 'timeout'])
-        )
+          inArray(runs.status, ['completed', 'failed', 'cancelled', 'timeout']),
+        ),
       );
 
     if (expiredRuns.length === 0) return 0;
 
-    const expiredIds = expiredRuns.map(r => r.id);
+    const expiredIds = expiredRuns.map((r) => r.id);
+    for (const id of expiredIds) this.runStats.delete(id);
 
-    // Delete artifacts first (foreign key)
-    await db.delete(runArtifacts)
-      .where(inArray(runArtifacts.runId, expiredIds));
+    await db.delete(runArtifacts).where(inArray(runArtifacts.runId, expiredIds));
 
-    // Update runs to expired status and clear data
-    await db.update(runs)
+    await db
+      .update(runs)
       .set({
         status: 'expired',
         outputs: null,
@@ -116,9 +124,7 @@ export class ExecutionService {
     return expiredRuns.length;
   }
 
-  /**
-   * Create a new run record
-   */
+  /** Create a new run record */
   async createRun(
     flowId: string,
     inputs: Record<string, unknown>,
@@ -128,12 +134,17 @@ export class ExecutionService {
       clientIp?: string;
       userAgent?: string;
       ttl?: number;
-    } = {}
+    } = {},
   ): Promise<string> {
     const runId = crypto.randomUUID();
     const now = new Date();
     const ttl = options.ttl || 3600;
     const expiresAt = new Date(now.getTime() + ttl * 1000);
+
+    // Strip large binary Uint8Array payloads when storing inputs metadata in SQLite
+    const storableInputs = JSON.stringify(inputs, (_k, v) =>
+      v instanceof Uint8Array ? { kind: 'bytes', byteLength: v.byteLength } : v,
+    );
 
     const newRun: NewRun = {
       id: runId,
@@ -146,16 +157,14 @@ export class ExecutionService {
       createdAt: now,
       ttl,
       expiresAt,
-      inputs: JSON.stringify(inputs),
+      inputs: storableInputs,
     };
 
     await db.insert(runs).values(newRun);
     return runId;
   }
 
-  /**
-   * Update run status
-   */
+  /** Update run status */
   async updateRunStatus(
     runId: string,
     status: RunStatus,
@@ -167,11 +176,9 @@ export class ExecutionService {
       nodeResults?: Record<string, NodeRunResult>;
       logs?: RunLog[];
       executionTimeMs?: number;
-    } = {}
+    } = {},
   ): Promise<void> {
-    const updateData: Partial<RunRecord> = {
-      status,
-    };
+    const updateData: Partial<RunRecord> = { status };
 
     if (status === 'running' && !updates.progress) {
       updateData.startedAt = new Date();
@@ -189,19 +196,19 @@ export class ExecutionService {
     if (updates.logs !== undefined) updateData.logs = JSON.stringify(updates.logs);
     if (updates.executionTimeMs !== undefined) updateData.executionTimeMs = updates.executionTimeMs;
 
-    await db.update(runs)
-      .set(updateData)
-      .where(eq(runs.id, runId));
+    await db.update(runs).set(updateData).where(eq(runs.id, runId));
   }
 
-  /**
-   * Add artifacts to a run
-   */
-  async addArtifacts(runId: string, artifacts: Omit<RunArtifact, 'id'>[]): Promise<void> {
+  /** Add artifacts to a run */
+  async addArtifacts(runId: string, artifacts: Omit<RunArtifact, 'id'>[]): Promise<RunArtifact[]> {
     const now = new Date();
-    
-    const newArtifacts: NewRunArtifact[] = artifacts.map(a => ({
+    const created: RunArtifact[] = artifacts.map((a) => ({
+      ...a,
       id: crypto.randomUUID(),
+    }));
+
+    const rows: NewRunArtifact[] = created.map((a) => ({
+      id: a.id,
       runId,
       name: a.name,
       type: a.type,
@@ -211,44 +218,35 @@ export class ExecutionService {
       createdAt: now,
     }));
 
-    if (newArtifacts.length > 0) {
-      await db.insert(runArtifacts).values(newArtifacts);
+    if (rows.length > 0) {
+      await db.insert(runArtifacts).values(rows);
     }
+    return created;
   }
 
-  /**
-   * Get a run by ID
-   */
+  /** Get a run by ID */
   async getRun(runId: string): Promise<Run | null> {
     const record = await db.select().from(runs).where(eq(runs.id, runId)).get();
-    
     if (!record) return null;
 
-    // Get artifacts
-    const artifacts = await db.select()
-      .from(runArtifacts)
-      .where(eq(runArtifacts.runId, runId));
-
+    const artifacts = await db.select().from(runArtifacts).where(eq(runArtifacts.runId, runId));
     return this.recordToRun(record, artifacts);
   }
 
-  /**
-   * List runs with pagination
-   */
-  async listRuns(options: {
-    flowId?: string;
-    flowApiId?: string;
-    status?: RunStatus[];
-    page?: number;
-    pageSize?: number;
-  } = {}): Promise<{ runs: Run[]; total: number }> {
-    const page = options.page || 1;
-    const pageSize = options.pageSize || 20;
+  /** List runs with pagination (newest first) */
+  async listRuns(
+    options: {
+      flowId?: string;
+      flowApiId?: string;
+      status?: RunStatus[];
+      page?: number;
+      pageSize?: number;
+    } = {},
+  ): Promise<{ runs: Run[]; total: number }> {
+    const page = Math.max(1, options.page || 1);
+    const pageSize = Math.min(100, Math.max(1, options.pageSize || 20));
     const offset = (page - 1) * pageSize;
 
-    let query = db.select().from(runs);
-
-    // Apply filters
     const conditions = [];
     if (options.flowId) conditions.push(eq(runs.flowId, options.flowId));
     if (options.flowApiId) conditions.push(eq(runs.flowApiId, options.flowApiId));
@@ -256,267 +254,268 @@ export class ExecutionService {
       conditions.push(inArray(runs.status, options.status));
     }
 
-    if (conditions.length > 0) {
-      query = query.where(and(...conditions)) as typeof query;
-    }
-
-    // Get total count (simplified - in production use COUNT query)
-    const allResults = await query;
+    const base = db.select().from(runs);
+    const filtered = conditions.length > 0 ? base.where(and(...conditions)) : base;
+    const allResults = await filtered.orderBy(desc(runs.createdAt));
     const total = allResults.length;
-
-    // Get paginated results
     const results = allResults.slice(offset, offset + pageSize);
 
-    // Convert to Run objects (without artifacts for list view)
-    const runsList = results.map(r => this.recordToRun(r, []));
-
-    return { runs: runsList, total };
+    return {
+      runs: results.map((r) => this.recordToRun(r, [])),
+      total,
+    };
   }
 
   /**
-   * Execute a flow synchronously
+   * Execute a Format-3 flow (or `.flow` ZIP bundle) synchronously inside the
+   * killable worker pool using the unified Psychoscript + Release AOT pipeline.
    */
   async executeFlowSync(
-    flow: FlowData,
+    flowSource: FlowData | FlowLike | string | Uint8Array,
     inputs: Record<string, unknown>,
-    options: ExecuteOptions & {
-      runId?: string;
-      apiKeyId?: string;
-      clientIp?: string;
-      userAgent?: string;
-      flowApiId?: string;
-    } = {}
+    options: ExecuteFlowServiceOptions = {},
   ): Promise<Run> {
-    // Create or use existing run
-    const runId = options.runId || await this.createRun(flow.id, inputs, {
-      flowApiId: options.flowApiId,
-      apiKeyId: options.apiKeyId,
-      clientIp: options.clientIp,
-      userAgent: options.userAgent,
-      ttl: options.ttl,
-    });
+    const createdAt = Date.now();
+    const persist = !options.ephemeral;
 
-    const logs: RunLog[] = [];
-    const nodeResults: Record<string, NodeRunResult> = {};
+    // Parse & validate Format-3 early so invalid flows fail fast without
+    // spawning a worker or leaving broken DB rows.
+    const parsedFlow =
+      flowSource instanceof Uint8Array || typeof flowSource === 'string'
+        ? parseServerFlow(flowSource)
+        : parseServerFlow(flowSource);
+
+    const runId = persist
+      ? options.runId ||
+        (await this.createRun(parsedFlow.id, inputs, {
+          flowApiId: options.flowApiId,
+          apiKeyId: options.apiKeyId,
+          clientIp: options.clientIp,
+          userAgent: options.userAgent,
+          ttl: options.ttl,
+        }))
+      : options.runId || crypto.randomUUID();
+
+    const streamedLogs: RunLog[] = [];
+    const timeout = options.timeout || 60_000;
+    const startedAt = Date.now();
 
     try {
-      // Update status to running
-      await this.updateRunStatus(runId, 'running');
-
-      // Map input node values to the flow
-      const flowWithInputs = this.mapInputsToFlow(flow, inputs);
-
-      // Track node progress
-      const totalNodes = flow.nodes.filter(n => n.type !== 'comment').length;
-      let completedNodes = 0;
-      const timeout = options.timeout || 60000;
-
-      // Fold the ORIGINAL flow (stable hash across requests; inputs are passed
-      // to the folded script by name) and reuse the compiled script per hash.
-      // Constant inputs keep their baked values — they can't be overridden.
-      const fold = getFoldedFlow(flow);
-      const constantLabels = new Set(
-        flow.nodes.filter((n) => isFieldNode(n) && n.data.isConstant).map((n) => fieldOf(n).name)
-      );
-      const foldedInputs = Object.fromEntries(
-        Object.entries(inputs).filter(([key]) => !constantLabels.has(key))
-      );
-      if (fold.folded) {
-        logs.push({
-          timestamp: Date.now(),
-          level: 'info',
-          message: `Folded flow ${fold.folded.hash} (${fold.cached ? 'cache hit' : 'compiled'}, ${fold.folded.nodeOrder.length} blocks)`,
-        });
+      if (persist) {
+        await this.updateRunStatus(runId, 'running');
       }
 
-      // Execute in a killable one-shot worker — user code never runs on the
-      // main server thread. Events (logs, node progress) are streamed back.
-      const startTime = Date.now();
-      let result: FlowWorkerResult;
+      let workerResult: FlowWorkerResult;
       try {
-        result = await runInExecutionWorker<FlowWorkerResult>(
+        workerResult = await runInExecutionWorker<FlowWorkerResult>(
           {
             kind: 'flow',
-            flow: flowWithInputs,
+            flow: flowSource instanceof Uint8Array ? flowSource : parsedFlow,
+            inputs,
             timeout,
-            folded: fold.folded
-              ? { source: fold.folded.source, hash: fold.folded.hash, nodeOrder: fold.folded.nodeOrder }
-              : undefined,
-            inputs: foldedInputs,
+            strictInputs: options.strictInputs ?? true,
+            trace: Boolean(options.trace),
+            profile: options.profile,
+            outputFormat: normalizeSchematicFormat(options.format),
           },
           {
             timeoutMs: timeout + EXECUTION_WORKER_GRACE_MS,
             registerKill: (kill) => this.activeKills.set(runId, kill),
             onEvent: (event) => {
-              const payload = event.payload as Record<string, any>;
-              switch (event.event) {
-                case 'log':
-                  logs.push({
-                    timestamp: (payload.timestamp as number) || Date.now(),
-                    level: payload.level as 'debug' | 'info' | 'warn' | 'error',
-                    message: String(payload.message),
-                  });
-                  break;
-                case 'node:start': {
-                  const nodeId = payload.nodeId as string;
-                  nodeResults[nodeId] = {
-                    nodeId,
-                    status: 'running',
-                    startedAt: Date.now(),
-                  };
-                  this.updateRunStatus(runId, 'running', {
-                    currentNode: nodeId,
-                    progress: Math.round((completedNodes / totalNodes) * 100),
-                  }).catch(console.error);
-                  break;
-                }
-                case 'node:finish': {
-                  completedNodes++;
-                  const nodeResult = nodeResults[payload.nodeId as string];
-                  if (nodeResult) {
-                    nodeResult.status = 'completed';
-                    nodeResult.completedAt = Date.now();
-                    nodeResult.output = payload.output;
-                    nodeResult.executionTimeMs =
-                      (nodeResult.completedAt || 0) - (nodeResult.startedAt || 0);
-                  }
-                  break;
-                }
-                case 'node:error': {
-                  const nodeResult = nodeResults[payload.nodeId as string];
-                  if (nodeResult) {
-                    nodeResult.status = 'failed';
-                    nodeResult.completedAt = Date.now();
-                    nodeResult.error = {
-                      code: (payload.error?.type as string) || 'EXECUTION_ERROR',
-                      message: payload.error?.message as string,
-                      nodeId: payload.nodeId as string,
-                      stack: payload.error?.stack as string | undefined,
-                    };
-                  }
-                  break;
+              const payload = event.payload as Record<string, unknown>;
+              if (event.event === 'log') {
+                streamedLogs.push({
+                  timestamp: (payload.timestamp as number) || Date.now(),
+                  level: (payload.level as RunLog['level']) || 'info',
+                  message: String(payload.message ?? ''),
+                });
+              } else if (event.event === 'progress' && persist) {
+                const pct =
+                  typeof payload.percent === 'number'
+                    ? payload.percent
+                    : typeof payload.fraction === 'number'
+                      ? Math.round(payload.fraction * 100)
+                      : undefined;
+                if (pct !== undefined) {
+                  this.updateRunStatus(runId, 'running', { progress: pct }).catch(() => {});
                 }
               }
             },
-          }
+          },
         );
       } finally {
         this.activeKills.delete(runId);
       }
-      const executionTimeMs = Date.now() - startTime;
 
-      // Process artifacts (schematics, files, etc.) and build serializable
-      // outputs — binary conversion already happened inside the worker.
-      const artifacts: Omit<RunArtifact, 'id'>[] = [];
-      const processedOutputs: Record<string, unknown> = {};
+      const executionTimeMs = Math.max(0, workerResult.endTime - workerResult.startTime);
+      const finalLogs: RunLog[] =
+        workerResult.logs.length > 0 ? workerResult.logs : streamedLogs;
 
-      for (const output of result.outputs) {
-        if ((output.kind === 'schem' || output.kind === 'binary') && output.base64) {
-          artifacts.push({
-            name: output.key,
-            type: output.kind === 'schem' ? 'schematic' : 'data',
-            format: output.kind === 'schem' ? 'schem' : 'binary',
-            size: output.size || 0,
-            data: output.base64,
-          });
-          processedOutputs[output.key] = {
-            format: output.kind === 'schem' ? 'schem' : 'binary',
-            data: output.base64,
-            metadata: {
-              name: output.key,
-              fileSize: output.size,
-            },
-          };
-        } else {
-          // Pass through other values unchanged
-          processedOutputs[output.key] = output.value;
+      const nodeResults: Record<string, NodeRunResult> | undefined = workerResult.nodeResults
+        ? Object.fromEntries(
+            Object.entries(workerResult.nodeResults).map(([nodeId, nr]) => [
+              nodeId,
+              {
+                nodeId: nr.nodeId,
+                status: nr.status,
+                executionTimeMs: nr.executionTimeMs,
+                output: nr.output,
+                error: nr.error,
+              },
+            ]),
+          )
+        : undefined;
+
+      if (workerResult.stats) {
+        this.runStats.set(runId, workerResult.stats);
+        if (this.runStats.size > 500) {
+          const oldest = this.runStats.keys().next().value;
+          if (oldest !== undefined) this.runStats.delete(oldest);
         }
       }
 
-      // Add artifacts
-      if (artifacts.length > 0) {
-        await this.addArtifacts(runId, artifacts);
+      const artifactsToSave: Omit<RunArtifact, 'id'>[] = workerResult.artifacts.map((a) => ({
+        name: a.name,
+        type: a.type,
+        format: a.format,
+        filename: a.filename,
+        mimeType: a.mimeType,
+        size: a.size,
+        data: a.base64,
+      }));
+
+      if (!persist) {
+        const ephemeralArtifacts: RunArtifact[] = artifactsToSave.map((a) => ({
+          ...a,
+          id: crypto.randomUUID(),
+        }));
+        return {
+          id: runId,
+          flowId: parsedFlow.id || '',
+          status: workerResult.status,
+          progress: workerResult.status === 'completed' ? 100 : undefined,
+          createdAt,
+          startedAt,
+          completedAt: Date.now(),
+          ttl: options.ttl || 3600,
+          inputs,
+          outputs: workerResult.outputs,
+          artifacts: ephemeralArtifacts,
+          logs: finalLogs,
+          nodeResults,
+          stats: workerResult.stats,
+          executionTimeMs,
+          error: workerResult.error,
+        };
       }
 
-      // Update run with results
-      if (result.status === 'completed') {
+      if (artifactsToSave.length > 0) {
+        await this.addArtifacts(runId, artifactsToSave);
+      }
+
+      if (workerResult.status === 'completed') {
         await this.updateRunStatus(runId, 'completed', {
           progress: 100,
-          outputs: processedOutputs,
+          outputs: workerResult.outputs,
           nodeResults,
-          logs,
+          logs: finalLogs,
           executionTimeMs,
         });
-      } else if (result.status === 'error') {
-        await this.updateRunStatus(runId, 'failed', {
-          error: result.errorNode ? {
-            code: 'EXECUTION_FAILED',
-            message: result.errorNode.message,
-            nodeId: result.errorNode.nodeId,
-            stack: result.errorNode.stack,
-          } : {
-            code: 'EXECUTION_FAILED',
-            message: 'Flow execution failed',
+      } else if (workerResult.status === 'timeout') {
+        await this.updateRunStatus(runId, 'timeout', {
+          error: workerResult.error ?? {
+            code: 'EXECUTION_TIMEOUT',
+            message: 'Flow execution timed out.',
           },
           nodeResults,
-          logs,
+          logs: finalLogs,
           executionTimeMs,
         });
-      } else if (result.status === 'cancelled') {
+      } else if (workerResult.status === 'cancelled') {
         await this.updateRunStatus(runId, 'cancelled', {
           nodeResults,
-          logs,
+          logs: finalLogs,
+          executionTimeMs,
+        });
+      } else {
+        await this.updateRunStatus(runId, 'failed', {
+          error: workerResult.error ?? {
+            code: 'EXECUTION_FAILED',
+            message: 'Flow execution failed.',
+          },
+          nodeResults,
+          logs: finalLogs,
           executionTimeMs,
         });
       }
 
-      // Return the updated run
-      return (await this.getRun(runId))!;
-
+      const stored = (await this.getRun(runId))!;
+      return stored;
     } catch (error) {
-      const err = error as Error;
+      const err = error as Error & { code?: string; details?: unknown };
 
-      // Explicit kill via cancelRun — record as cancelled, not failed
       if (err instanceof ExecutionCancelledError || err.name === 'ExecutionCancelledError') {
-        await this.updateRunStatus(runId, 'cancelled', {
-          logs,
-          nodeResults,
+        if (persist) {
+          await this.updateRunStatus(runId, 'cancelled', { logs: streamedLogs });
+          return (await this.getRun(runId))!;
+        }
+        return {
+          id: runId,
+          flowId: parsedFlow.id || '',
+          status: 'cancelled',
+          createdAt,
+          startedAt,
+          completedAt: Date.now(),
+          ttl: options.ttl || 3600,
+          inputs,
+          logs: streamedLogs,
+          executionTimeMs: Date.now() - startedAt,
+        };
+      }
+
+      const isTimeout =
+        err.code === 'EXECUTION_TIMEOUT' ||
+        /timeout|timed out/i.test(err.message);
+      const runError: RunError = {
+        code: err.code || (isTimeout ? 'EXECUTION_TIMEOUT' : 'EXECUTION_FAILED'),
+        message: err.message,
+        ...(err.details !== undefined ? { details: err.details } : {}),
+      };
+      const status: RunStatus = isTimeout ? 'timeout' : 'failed';
+
+      if (persist) {
+        await this.updateRunStatus(runId, status, {
+          error: runError,
+          logs: streamedLogs,
+          executionTimeMs: Date.now() - startedAt,
         });
         return (await this.getRun(runId))!;
       }
 
-      // Check if it's a timeout (incl. the worker hard-kill timeout)
-      const isTimeout = err.message.includes('timeout') || err.message.includes('timed out');
-
-      await this.updateRunStatus(runId, isTimeout ? 'timeout' : 'failed', {
-        error: {
-          code: isTimeout ? 'EXECUTION_TIMEOUT' : 'EXECUTION_FAILED',
-          message: err.message,
-          stack: err.stack,
-        },
-        logs,
-        nodeResults,
-      });
-
-      return (await this.getRun(runId))!;
+      return {
+        id: runId,
+        flowId: parsedFlow.id || '',
+        status,
+        createdAt,
+        startedAt,
+        completedAt: Date.now(),
+        ttl: options.ttl || 3600,
+        inputs,
+        logs: streamedLogs,
+        error: runError,
+        executionTimeMs: Date.now() - startedAt,
+      };
     }
   }
 
-  /**
-   * Execute a flow asynchronously (returns immediately)
-   */
+  /** Execute a flow asynchronously (returns immediately with status/result URLs) */
   async executeFlowAsync(
-    flow: FlowData,
+    flow: FlowData | FlowLike | string | Uint8Array,
     inputs: Record<string, unknown>,
-    options: ExecuteOptions & {
-      apiKeyId?: string;
-      clientIp?: string;
-      userAgent?: string;
-      flowApiId?: string;
-    } = {}
+    options: Omit<ExecuteFlowServiceOptions, 'runId' | 'ephemeral'> = {},
   ): Promise<{ runId: string; statusUrl: string; resultUrl: string }> {
-    // Create the run
-    const runId = await this.createRun(flow.id, inputs, {
+    const parsedFlow = parseServerFlow(flow);
+    const runId = await this.createRun(parsedFlow.id, inputs, {
       flowApiId: options.flowApiId,
       apiKeyId: options.apiKeyId,
       clientIp: options.clientIp,
@@ -524,25 +523,23 @@ export class ExecutionService {
       ttl: options.ttl,
     });
 
-    // Start execution in background
-    // Note: In a production system, this would be a job queue
-    this.executeFlowSync(flow, inputs, { ...options, runId }).then(async (run) => {
-      // Call webhook if specified
-      if (options.webhook && ['completed', 'failed', 'timeout'].includes(run.status)) {
-        try {
-          await fetch(options.webhook, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ run }),
-          });
-        } catch (err) {
-          console.error(`Webhook call failed for run ${runId}:`, err);
+    this.executeFlowSync(flow, inputs, { ...options, runId })
+      .then(async (run) => {
+        if (options.webhook && ['completed', 'failed', 'timeout'].includes(run.status)) {
+          try {
+            await fetch(options.webhook, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ run }),
+            });
+          } catch (err) {
+            console.error(`Webhook call failed for run ${runId}:`, err);
+          }
         }
-      }
-    }).catch(console.error);
+      })
+      .catch(console.error);
 
-    const baseUrl = process.env.API_BASE_URL || 'http://localhost:3001';
-    
+    const baseUrl = process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 3001}`;
     return {
       runId,
       statusUrl: `${baseUrl}/api/v1/runs/${runId}`,
@@ -550,16 +547,12 @@ export class ExecutionService {
     };
   }
 
-  /**
-   * Cancel a running execution
-   */
+  /** Cancel a running execution (terminates its worker) */
   async cancelRun(runId: string): Promise<boolean> {
     const run = await db.select().from(runs).where(eq(runs.id, runId)).get();
-
     if (!run) return false;
     if (!['pending', 'running'].includes(run.status)) return false;
 
-    // Actually kill the execution worker if this run is in flight
     const kill = this.activeKills.get(runId);
     if (kill) {
       this.activeKills.delete(runId);
@@ -574,42 +567,12 @@ export class ExecutionService {
     return true;
   }
 
-  /**
-   * Map API inputs to flow input nodes
-   */
-  private mapInputsToFlow(flow: FlowData, inputs: Record<string, unknown>): FlowData {
-    const mappedNodes = flow.nodes.map(node => {
-      // Only exposed input nodes take caller values; constants keep theirs.
-      if (!isFieldNode(node) || node.data.isConstant) {
-        return node;
-      }
-
-      const label = fieldOf(node).name;
-      
-      // Check if we have an input value for this node
-      if (label in inputs) {
-        return {
-          ...node,
-          data: {
-            ...node.data,
-            value: inputs[label],
-          },
-        };
-      }
-
-      return node;
-    });
-
-    return {
-      ...flow,
-      nodes: mappedNodes,
-    };
-  }
-
-  /**
-   * Convert database record to Run object
-   */
-  private recordToRun(record: RunRecord, artifactRecords: typeof runArtifacts.$inferSelect[]): Run {
+  /** Convert database record to Run object */
+  private recordToRun(
+    record: RunRecord,
+    artifactRecords: (typeof runArtifacts.$inferSelect)[],
+  ): Run {
+    const stats = this.runStats.get(record.id);
     return {
       id: record.id,
       flowId: record.flowId,
@@ -618,7 +581,7 @@ export class ExecutionService {
       clientIp: record.clientIp || undefined,
       userAgent: record.userAgent || undefined,
       status: record.status as RunStatus,
-      progress: record.progress || undefined,
+      progress: record.progress ?? undefined,
       currentNode: record.currentNode || undefined,
       createdAt: record.createdAt?.getTime() || Date.now(),
       startedAt: record.startedAt?.getTime(),
@@ -630,18 +593,21 @@ export class ExecutionService {
       error: record.error ? JSON.parse(record.error) : undefined,
       nodeResults: record.nodeResults ? JSON.parse(record.nodeResults) : undefined,
       logs: record.logs ? JSON.parse(record.logs) : undefined,
-      executionTimeMs: record.executionTimeMs || undefined,
-      artifacts: artifactRecords.map(a => ({
+      executionTimeMs: record.executionTimeMs ?? undefined,
+      ...(stats ? { stats } : {}),
+      artifacts: artifactRecords.map((a) => ({
         id: a.id,
         name: a.name,
         type: a.type as 'schematic' | 'image' | 'data' | 'file',
         format: a.format,
+        filename: `${a.name.replace(/\.[^.]+$/, '') || 'output'}.${a.format}`,
+        mimeType: mimeForFormat(a.format),
         size: a.size,
         data: a.data || undefined,
+        url: `/api/v1/runs/${record.id}/artifacts/${a.id}`,
       })),
     };
   }
 }
 
-// Export singleton instance
 export const executionService = ExecutionService.getInstance();

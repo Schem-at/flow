@@ -1,13 +1,25 @@
 /**
  * API v1 Routes
- * Flow execution API with OpenAPI support
+ * Format-3 Flow execution API with JSON + multipart/form-data + .flow ZIP
+ * support, OpenAPI 3.0 schema generation, typed artifacts, and ZIP bundling.
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { eq, and } from 'drizzle-orm';
-import { db, flows, flowApis, type NewFlowApi } from '../db/index.js';
+import { db, flows, flowApis, apiKeys, type NewFlowApi } from '../db/index.js';
 import { executionService } from '../services/execution.js';
-import { generateOpenApiSpec, generateSlug, extractFlowInputs, extractFlowOutputs } from '../services/openapi.js';
+import {
+  buildArtifactsZip,
+  FlowExecutionError,
+  mimeForFormat,
+  parseServerFlow,
+} from '../services/flowExecutor.js';
+import {
+  generateOpenApiSpec,
+  generateSlug,
+  extractFlowInputs,
+  extractFlowOutputs,
+} from '../services/openapi.js';
 import {
   authMiddleware,
   requireAuth,
@@ -19,16 +31,17 @@ import {
   createJwt,
   type AuthContext,
 } from '../middleware/auth.js';
-import type { FlowData } from '@flow/core';
+import { assertFlowFormat, type FlowData, type FlowLike } from '@flow/core';
 import type {
   FlowApi,
   ExecuteFlowRequest,
   ExecuteFlowResponse,
+  ExecuteOptions,
   AsyncExecuteResponse,
+  Run,
   RunStatusResponse,
   ListRunsResponse,
   FlowSchemaResponse,
-  ApiScope,
 } from 'shared';
 
 const apiV1Router = new Hono<{
@@ -44,6 +57,232 @@ apiV1Router.use('*', authMiddleware);
 apiV1Router.use('*', rateLimit(100, 60000)); // 100 req/min
 
 // ============================================================================
+// Helpers: Request Parsing & Content-Negotiated Responses
+// ============================================================================
+
+function parseScalarFormField(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed !== '' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) return num;
+  }
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+async function parseRunPayload(
+  c: Context,
+): Promise<{
+  inputs: Record<string, unknown>;
+  options: ExecuteOptions;
+  flow?: FlowLike | Uint8Array;
+}> {
+  const contentType = (c.req.header('content-type') || '').toLowerCase();
+
+  if (contentType.includes('multipart/form-data')) {
+    const form = await c.req.formData();
+    const inputs: Record<string, unknown> = {};
+    let options: ExecuteOptions = {};
+    let flow: FlowLike | Uint8Array | undefined;
+
+    for (const [key, entry] of form.entries()) {
+      if (typeof entry !== 'string') {
+        const file = entry as File;
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (key === 'flow') {
+          flow = bytes;
+        } else {
+          const dot = file.name.lastIndexOf('.');
+          const format = dot >= 0 ? file.name.slice(dot + 1).toLowerCase() : 'bin';
+          inputs[key] = {
+            data: bytes,
+            filename: file.name,
+            format,
+            metadata: { name: file.name, fileSize: bytes.byteLength, mimeType: file.type || undefined },
+          };
+        }
+        continue;
+      }
+
+      if (key === 'inputs') {
+        try {
+          const parsed = JSON.parse(entry);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            Object.assign(inputs, parsed);
+          }
+        } catch {
+          throw new FlowExecutionError('INVALID_INPUT', 'Multipart `inputs` field must be valid JSON.');
+        }
+      } else if (key === 'options') {
+        try {
+          const parsed = JSON.parse(entry);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            options = parsed as ExecuteOptions;
+          }
+        } catch {
+          throw new FlowExecutionError('INVALID_INPUT', 'Multipart `options` field must be valid JSON.');
+        }
+      } else if (key === 'flow') {
+        try {
+          flow = JSON.parse(entry) as FlowLike;
+        } catch {
+          throw new FlowExecutionError('INVALID_FLOW_FORMAT', 'Multipart `flow` field must be valid JSON.');
+        }
+      } else {
+        inputs[key] = parseScalarFormField(entry);
+      }
+    }
+
+    return { inputs, options, flow };
+  }
+
+  if (
+    contentType.includes('application/zip') ||
+    contentType.includes('application/octet-stream')
+  ) {
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    const inputs: Record<string, unknown> = {};
+    const options: ExecuteOptions = {};
+    const url = new URL(c.req.url);
+    for (const [k, v] of url.searchParams.entries()) {
+      if (k === 'format' || k === 'trace' || k === 'output' || k === 'timeout') continue;
+      inputs[k] = parseScalarFormField(v);
+    }
+    return { inputs, options, flow: bytes };
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as ExecuteFlowRequest & {
+    flow?: FlowLike;
+    flowData?: FlowLike;
+    bundle?: string;
+  };
+  const flow =
+    body.flow ??
+    body.flowData ??
+    (typeof body.bundle === 'string' ? new Uint8Array(Buffer.from(body.bundle, 'base64')) : undefined);
+  return {
+    inputs: body.inputs && typeof body.inputs === 'object' ? body.inputs : {},
+    options: body.options && typeof body.options === 'object' ? body.options : {},
+    flow,
+  };
+}
+
+function applyQueryOptions(c: Context, options: ExecuteOptions): {
+  options: ExecuteOptions;
+  outputName?: string;
+  wantsZip: boolean;
+} {
+  const formatQuery = c.req.query('format')?.toLowerCase();
+  const traceQuery = c.req.query('trace');
+  const timeoutQuery = c.req.query('timeout');
+  const outputName = c.req.query('output') || undefined;
+  const accept = (c.req.header('accept') || '').toLowerCase();
+
+  const merged: ExecuteOptions = { ...options };
+  if (
+    formatQuery === 'schem' ||
+    formatQuery === 'litematic' ||
+    formatQuery === 'mcstructure' ||
+    formatQuery === 'snapshot' ||
+    formatQuery === 'zip'
+  ) {
+    merged.format = formatQuery;
+  }
+  if (traceQuery === '1' || traceQuery === 'true') {
+    merged.trace = true;
+  }
+  if (timeoutQuery) {
+    const ms = Number(timeoutQuery);
+    if (Number.isFinite(ms) && ms > 0) merged.timeout = ms;
+  }
+
+  const wantsZip = merged.format === 'zip' || accept.includes('application/zip');
+  return { options: merged, outputName, wantsZip };
+}
+
+function httpStatusForRun(run: Run): 200 | 400 | 408 | 413 | 500 {
+  if (run.status === 'completed') return 200;
+  if (run.status === 'timeout') return 408;
+  const code = run.error?.code;
+  if (code === 'INVALID_INPUT' || code === 'INVALID_FLOW_FORMAT') return 400;
+  if (code === 'OUTPUT_TOO_LARGE') return 413;
+  return 500;
+}
+
+function sendRunResponse(
+  c: Context,
+  run: Run,
+  opts: { outputName?: string; wantsZip?: boolean; slugOrName?: string } = {},
+) {
+  const accept = (c.req.header('accept') || '').toLowerCase();
+  const wantsJson = accept.includes('application/json');
+
+  if (run.status === 'completed' && run.artifacts && run.artifacts.length > 0) {
+    // 1. Explicit ZIP bundle download (?format=zip or Accept: application/zip)
+    if (opts.wantsZip && !wantsJson) {
+      const zipBytes = buildArtifactsZip(run.artifacts);
+      const name = (opts.slugOrName || run.flowId || 'flow-outputs').replace(/[^a-zA-Z0-9._-]+/g, '-');
+      return new Response(Buffer.from(zipBytes), {
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${name}.zip"`,
+          'Content-Length': String(zipBytes.byteLength),
+          'X-Run-Id': run.id,
+          'X-Execution-Time-Ms': String(run.executionTimeMs || 0),
+        },
+      });
+    }
+
+    // 2. Named output download (?output=<name>) or single artifact when caller doesn't request JSON
+    const targetArtifact = opts.outputName
+      ? run.artifacts.find((a) => a.name === opts.outputName || a.filename === opts.outputName)
+      : !wantsJson && run.artifacts.length === 1
+        ? run.artifacts[0]
+        : undefined;
+
+    if (targetArtifact && targetArtifact.data) {
+      const data = Buffer.from(targetArtifact.data, 'base64');
+      const filename = targetArtifact.filename || `${targetArtifact.name}.${targetArtifact.format}`;
+      return new Response(data, {
+        headers: {
+          'Content-Type': targetArtifact.mimeType || mimeForFormat(targetArtifact.format),
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'Content-Length': String(data.byteLength),
+          'X-Run-Id': run.id,
+          'X-Execution-Time-Ms': String(run.executionTimeMs || 0),
+        },
+      });
+    }
+  }
+
+  const response: ExecuteFlowResponse = {
+    success: run.status === 'completed',
+    runId: run.id,
+    status: run.status,
+    outputs: run.outputs,
+    artifacts: run.artifacts,
+    logs: run.logs,
+    ...(run.nodeResults ? { nodeResults: run.nodeResults } : {}),
+    ...(run.stats ? { stats: run.stats } : {}),
+    executionTimeMs: run.executionTimeMs,
+    error: run.error,
+  };
+
+  return c.json(response, httpStatusForRun(run));
+}
+
+// ============================================================================
 // Flow API Management
 // ============================================================================
 
@@ -52,27 +291,28 @@ apiV1Router.use('*', rateLimit(100, 60000)); // 100 req/min
  */
 apiV1Router.get('/flows', requireScopes('flow:read'), async (c) => {
   const auth = c.get('auth');
-  
-  let results = await db.select({
-    id: flowApis.id,
-    flowId: flowApis.flowId,
-    slug: flowApis.slug,
-    title: flowApis.title,
-    description: flowApis.description,
-    version: flowApis.apiVersion,
-    enabled: flowApis.enabled,
-    tags: flowApis.tags,
-  }).from(flowApis)
+
+  let results = await db
+    .select({
+      id: flowApis.id,
+      flowId: flowApis.flowId,
+      slug: flowApis.slug,
+      title: flowApis.title,
+      description: flowApis.description,
+      version: flowApis.apiVersion,
+      enabled: flowApis.enabled,
+      tags: flowApis.tags,
+    })
+    .from(flowApis)
     .where(eq(flowApis.enabled, true));
 
-  // Filter by allowed flows
   if (auth.flowIds) {
-    results = results.filter(r => auth.flowIds!.includes(r.flowId));
+    results = results.filter((r) => auth.flowIds!.includes(r.flowId));
   }
 
   return c.json({
     success: true,
-    flows: results.map(r => ({
+    flows: results.map((r) => ({
       ...r,
       tags: r.tags ? JSON.parse(r.tags) : [],
     })),
@@ -80,7 +320,7 @@ apiV1Router.get('/flows', requireScopes('flow:read'), async (c) => {
 });
 
 /**
- * POST /api/v1/flows/:flowId/publish - Publish a flow as an API
+ * POST /api/v1/flows/:flowId/publish - Publish a Format-3 flow as an API
  */
 apiV1Router.post('/flows/:flowId/publish', requireScopes('flow:read'), async (c) => {
   const flowId = c.req.param('flowId');
@@ -90,18 +330,24 @@ apiV1Router.post('/flows/:flowId/publish', requireScopes('flow:read'), async (c)
     return c.json({ success: false, error: { code: 'FLOW_NOT_FOUND', message: 'Flow not found' } }, 404);
   }
 
-  // Get the flow
   const flow = await db.select().from(flows).where(eq(flows.id, flowId)).get();
   if (!flow) {
     return c.json({ success: false, error: { code: 'FLOW_NOT_FOUND', message: 'Flow not found' } }, 404);
   }
 
   const flowData: FlowData = JSON.parse(flow.jsonContent);
+  try {
+    assertFlowFormat(flowData);
+  } catch (err) {
+    return c.json(
+      { success: false, error: { code: 'INVALID_FLOW_FORMAT', message: (err as Error).message } },
+      400,
+    );
+  }
+
   const body = await c.req.json().catch(() => ({}));
-  
-  // Check if already published
   const existing = await db.select().from(flowApis).where(eq(flowApis.flowId, flowId)).get();
-  
+
   const slug = body.slug || existing?.slug || generateSlug(flow.name);
   const title = body.title || existing?.title || flow.name;
   const description = body.description || existing?.description;
@@ -127,13 +373,12 @@ apiV1Router.post('/flows/:flowId/publish', requireScopes('flow:read'), async (c)
     updatedAt: Date.now(),
   };
 
-  // Generate OpenAPI spec
   const baseUrl = process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 3001}`;
   flowApi.openApiSpec = generateOpenApiSpec(flowData, flowApi, baseUrl);
 
   if (existing) {
-    // Update
-    await db.update(flowApis)
+    await db
+      .update(flowApis)
       .set({
         slug,
         flowVersion: flow.version,
@@ -149,7 +394,6 @@ apiV1Router.post('/flows/:flowId/publish', requireScopes('flow:read'), async (c)
       })
       .where(eq(flowApis.id, existing.id));
   } else {
-    // Insert
     const newFlowApi: NewFlowApi = {
       id: flowApi.id,
       flowId,
@@ -169,19 +413,18 @@ apiV1Router.post('/flows/:flowId/publish', requireScopes('flow:read'), async (c)
     await db.insert(flowApis).values(newFlowApi);
   }
 
-  return c.json({
-    success: true,
-    flowApi,
-  });
+  return c.json({ success: true, flowApi });
 });
 
 /**
- * GET /api/v1/flows/:slug/schema - Get OpenAPI schema for a flow
+ * GET /api/v1/flows/:slug/schema - Get OpenAPI schema + contract summary for a flow
  */
 apiV1Router.get('/flows/:slug/schema', async (c) => {
   const slug = c.req.param('slug');
-  
-  const flowApi = await db.select().from(flowApis)
+
+  const flowApi = await db
+    .select()
+    .from(flowApis)
     .where(and(eq(flowApis.slug, slug), eq(flowApis.enabled, true)))
     .get();
 
@@ -197,12 +440,15 @@ apiV1Router.get('/flows/:slug/schema', async (c) => {
   const flowData: FlowData = JSON.parse(flow.jsonContent);
   const inputs = extractFlowInputs(flowData);
   const outputs = extractFlowOutputs(flowData);
+  const baseUrl = process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 3001}`;
 
-  const response: FlowSchemaResponse = {
+  const response: FlowSchemaResponse & { inputs: unknown; outputs: unknown } = {
     success: true,
     flowId: flowApi.flowId,
     flowName: flow.name,
-    schema: flowApi.openApiSpec ? JSON.parse(flowApi.openApiSpec) : generateOpenApiSpec(
+    inputs,
+    outputs,
+    schema: generateOpenApiSpec(
       flowData,
       {
         id: flowApi.id,
@@ -218,7 +464,7 @@ apiV1Router.get('/flows/:slug/schema', async (c) => {
         version: flowApi.apiVersion,
         createdAt: flowApi.createdAt?.getTime() || Date.now(),
       },
-      process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 3001}`
+      baseUrl,
     ),
   };
 
@@ -226,12 +472,14 @@ apiV1Router.get('/flows/:slug/schema', async (c) => {
 });
 
 /**
- * GET /api/v1/flows/:slug/openapi.json - Get raw OpenAPI spec
+ * GET /api/v1/flows/:slug/openapi.json - Get raw OpenAPI 3.0 spec
  */
 apiV1Router.get('/flows/:slug/openapi.json', async (c) => {
   const slug = c.req.param('slug');
-  
-  const flowApi = await db.select().from(flowApis)
+
+  const flowApi = await db
+    .select()
+    .from(flowApis)
     .where(and(eq(flowApis.slug, slug), eq(flowApis.enabled, true)))
     .get();
 
@@ -239,11 +487,6 @@ apiV1Router.get('/flows/:slug/openapi.json', async (c) => {
     return c.json({ success: false, error: { code: 'FLOW_NOT_FOUND', message: 'Flow API not found' } }, 404);
   }
 
-  if (flowApi.openApiSpec) {
-    return c.json(JSON.parse(flowApi.openApiSpec));
-  }
-
-  // Generate on the fly
   const flow = await db.select().from(flows).where(eq(flows.id, flowApi.flowId)).get();
   if (!flow) {
     return c.json({ success: false, error: { code: 'FLOW_NOT_FOUND', message: 'Flow not found' } }, 404);
@@ -266,7 +509,7 @@ apiV1Router.get('/flows/:slug/openapi.json', async (c) => {
       version: flowApi.apiVersion,
       createdAt: flowApi.createdAt?.getTime() || Date.now(),
     },
-    process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 3001}`
+    process.env.API_BASE_URL || `http://localhost:${process.env.PORT || 3001}`,
   );
 
   return c.json(spec);
@@ -277,50 +520,101 @@ apiV1Router.get('/flows/:slug/openapi.json', async (c) => {
 // ============================================================================
 
 /**
- * POST /api/v1/flows/:idOrSlug/run - Execute a flow by ID or slug
- * This is the main execution endpoint - works with any saved flow
+ * POST /api/v1/run - Stateless ad-hoc execution of a Format-3 JSON flow or `.flow` ZIP bundle.
+ * Accepts JSON (`{ flow, inputs, options }`), raw `.flow` ZIP (`application/zip`),
+ * or `multipart/form-data` (`flow` file + scalar/file inputs).
+ */
+apiV1Router.post('/run', requireScopes('flow:execute'), async (c) => {
+  let payload;
+  try {
+    payload = await parseRunPayload(c);
+  } catch (err) {
+    const code = err instanceof FlowExecutionError ? err.code : 'INVALID_INPUT';
+    return c.json({ success: false, error: { code, message: (err as Error).message } }, 400);
+  }
+
+  if (!payload.flow) {
+    return c.json(
+      { success: false, error: { code: 'INVALID_INPUT', message: 'A Format-3 flow JSON or .flow ZIP bundle is required.' } },
+      400,
+    );
+  }
+
+  let parsedFlow: FlowData;
+  try {
+    parsedFlow = parseServerFlow(payload.flow);
+  } catch (err) {
+    const code = err instanceof FlowExecutionError ? err.code : 'INVALID_FLOW_FORMAT';
+    return c.json({ success: false, error: { code, message: (err as Error).message } }, 400);
+  }
+
+  const { options, outputName, wantsZip } = applyQueryOptions(c, payload.options);
+  const timeout = Math.min(options.timeout || 60_000, 300_000);
+
+  const run = await executionService.executeFlowSync(payload.flow, payload.inputs, {
+    ...options,
+    timeout,
+    ephemeral: true,
+  });
+
+  return sendRunResponse(c, run, { outputName, wantsZip, slugOrName: parsedFlow.name || parsedFlow.id });
+});
+
+/**
+ * POST /api/v1/flows/:idOrSlug/run - Execute a saved/published flow by ID or slug.
+ * Supports JSON (`{ inputs, options }`), `multipart/form-data` uploads,
+ * `?format=schem|litematic|mcstructure|snapshot|zip`, `?output=<name>`, and `?trace=true`.
  */
 apiV1Router.post('/flows/:idOrSlug/run', requireScopes('flow:execute'), async (c) => {
   const idOrSlug = c.req.param('idOrSlug');
   const auth = c.get('auth');
 
-  // Try to find flow by ID first, then by slug
   let flow = await db.select().from(flows).where(eq(flows.id, idOrSlug)).get();
   let flowApi = null;
-  
+
   if (!flow) {
-    // Try finding by slug in flowApis
-    flowApi = await db.select().from(flowApis)
+    flowApi = await db
+      .select()
+      .from(flowApis)
       .where(and(eq(flowApis.slug, idOrSlug), eq(flowApis.enabled, true)))
       .get();
-    
+
     if (flowApi) {
       flow = await db.select().from(flows).where(eq(flows.id, flowApi.flowId)).get();
     }
   }
 
-  if (!flow) {
+  if (!flow || !canAccessFlow(auth, flow.id)) {
     return c.json({ success: false, error: { code: 'FLOW_NOT_FOUND', message: 'Flow not found' } }, 404);
   }
 
-  if (!canAccessFlow(auth, flow.id)) {
-    return c.json({ success: false, error: { code: 'FLOW_NOT_FOUND', message: 'Flow not found' } }, 404);
+  let flowData: FlowData;
+  try {
+    flowData = parseServerFlow(flow.jsonContent);
+  } catch (err) {
+    return c.json(
+      { success: false, error: { code: 'INVALID_FLOW_FORMAT', message: (err as Error).message } },
+      400,
+    );
   }
 
-  const flowData: FlowData = JSON.parse(flow.jsonContent);
-  const body: ExecuteFlowRequest = await c.req.json().catch(() => ({ inputs: {} }));
-  
-  const inputs = body.inputs || {};
-  const options = body.options || {};
-  
-  // Calculate effective TTL
+  let payload;
+  try {
+    payload = await parseRunPayload(c);
+  } catch (err) {
+    const code = err instanceof FlowExecutionError ? err.code : 'INVALID_INPUT';
+    return c.json({ success: false, error: { code, message: (err as Error).message } }, 400);
+  }
+
+  const { options, outputName, wantsZip } = applyQueryOptions(c, payload.options);
   const defaultTtl = flowApi?.defaultTtl || 3600;
   const ttl = getEffectiveTtl(options.ttl, defaultTtl, auth);
-  const timeout = Math.min(options.timeout || flowApi?.timeout || 60000, flowApi?.timeout || 60000);
+  const maxTimeout = flowApi?.timeout || 60_000;
+  const timeout = Math.min(options.timeout || maxTimeout, maxTimeout);
 
-  // Check if async execution
   if (options.async) {
-    const result = await executionService.executeFlowAsync(flowData, inputs, {
+    const result = await executionService.executeFlowAsync(flowData, payload.inputs, {
+      ...options,
       flowApiId: flowApi?.id,
       apiKeyId: auth.apiKey?.id,
       clientIp: c.req.header('x-forwarded-for') || c.req.header('x-real-ip'),
@@ -341,8 +635,8 @@ apiV1Router.post('/flows/:idOrSlug/run', requireScopes('flow:execute'), async (c
     return c.json(response, 202);
   }
 
-  // Synchronous execution
-  const run = await executionService.executeFlowSync(flowData, inputs, {
+  const run = await executionService.executeFlowSync(flowData, payload.inputs, {
+    ...options,
     flowApiId: flowApi?.id,
     apiKeyId: auth.apiKey?.id,
     clientIp: c.req.header('x-forwarded-for') || c.req.header('x-real-ip'),
@@ -351,59 +645,11 @@ apiV1Router.post('/flows/:idOrSlug/run', requireScopes('flow:execute'), async (c
     timeout,
   });
 
-  // If there's exactly one artifact, return the file directly (unless client wants JSON)
-  const acceptHeader = c.req.header('accept') || '';
-  const wantsJson = acceptHeader.includes('application/json');
-  
-  if (!wantsJson && run.status === 'completed' && run.artifacts && run.artifacts.length === 1) {
-    const artifact = run.artifacts[0]!;
-    if (artifact.data) {
-      const contentTypes: Record<string, string> = {
-        'nbt': 'application/octet-stream',
-        'schem': 'application/octet-stream',
-        'schematic': 'application/octet-stream',
-        'litematic': 'application/octet-stream',
-        'json': 'application/json',
-        'png': 'image/png',
-        'jpg': 'image/jpeg',
-        'jpeg': 'image/jpeg',
-        'txt': 'text/plain',
-        'csv': 'text/csv',
-      };
-      const contentType = contentTypes[artifact.format] || 'application/octet-stream';
-      const filename = `${artifact.name}.${artifact.format}`;
-      
-      // Decode base64 data
-      const data = Buffer.from(artifact.data, 'base64');
-      
-      return new Response(data, {
-        headers: {
-          'Content-Type': contentType,
-          'Content-Disposition': `attachment; filename="${filename}"`,
-          'Content-Length': String(data.byteLength),
-          'X-Run-Id': run.id,
-          'X-Execution-Time-Ms': String(run.executionTimeMs || 0),
-        },
-      });
-    }
-  }
-
-  const response: ExecuteFlowResponse = {
-    success: run.status === 'completed',
-    runId: run.id,
-    status: run.status,
-    outputs: run.outputs,
-    artifacts: run.artifacts,
-    executionTimeMs: run.executionTimeMs,
-    error: run.error,
-  };
-
-  const statusCode = run.status === 'completed' ? 200 
-    : run.status === 'failed' ? 500 
-    : run.status === 'timeout' ? 408 
-    : 200;
-
-  return c.json(response, statusCode);
+  return sendRunResponse(c, run, {
+    outputName,
+    wantsZip,
+    slugOrName: flowApi?.slug || generateSlug(flow.name) || flow.id,
+  });
 });
 
 // ============================================================================
@@ -417,26 +663,23 @@ apiV1Router.get('/runs', requireScopes('run:read'), async (c) => {
   const auth = c.get('auth');
   const flowId = c.req.query('flowId');
   const status = c.req.query('status')?.split(',') as any[];
-  const page = parseInt(c.req.query('page') || '1');
-  const pageSize = Math.min(parseInt(c.req.query('pageSize') || '20'), 100);
+  const page = parseInt(c.req.query('page') || '1', 10);
+  const pageSize = Math.min(parseInt(c.req.query('pageSize') || '20', 10), 100);
 
-  // Filter by allowed flows
-  let effectiveFlowId = flowId;
   if (auth.flowIds && flowId && !auth.flowIds.includes(flowId)) {
     return c.json({ success: true, runs: [], total: 0, page, pageSize, hasMore: false });
   }
 
   const result = await executionService.listRuns({
-    flowId: effectiveFlowId,
+    flowId,
     status,
     page,
     pageSize,
   });
 
-  // Filter by allowed flows
   let filteredRuns = result.runs;
   if (auth.flowIds) {
-    filteredRuns = filteredRuns.filter(r => auth.flowIds!.includes(r.flowId));
+    filteredRuns = filteredRuns.filter((r) => auth.flowIds!.includes(r.flowId));
   }
 
   const response: ListRunsResponse = {
@@ -459,68 +702,92 @@ apiV1Router.get('/runs/:runId', requireScopes('run:read'), async (c) => {
   const auth = c.get('auth');
 
   const run = await executionService.getRun(runId);
-  
-  if (!run) {
+  if (!run || !canAccessFlow(auth, run.flowId)) {
     return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
   }
 
-  if (!canAccessFlow(auth, run.flowId)) {
-    return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
-  }
-
-  const response: RunStatusResponse = {
-    success: true,
-    run,
-  };
-
+  const response: RunStatusResponse = { success: true, run };
   return c.json(response);
 });
 
 /**
- * GET /api/v1/runs/:runId/result - Get run result (shortcut to outputs)
+ * GET /api/v1/runs/:runId/result - Get run result (shortcut to outputs + artifact links)
  */
 apiV1Router.get('/runs/:runId/result', requireScopes('run:read'), async (c) => {
   const runId = c.req.param('runId');
   const auth = c.get('auth');
 
   const run = await executionService.getRun(runId);
-  
-  if (!run) {
-    return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
-  }
-
-  if (!canAccessFlow(auth, run.flowId)) {
+  if (!run || !canAccessFlow(auth, run.flowId)) {
     return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
   }
 
   if (run.status === 'pending' || run.status === 'running') {
-    return c.json({ 
-      success: false, 
-      status: run.status,
-      progress: run.progress,
-      error: { code: 'RUN_IN_PROGRESS', message: 'Run is still in progress' } 
-    }, 202);
+    return c.json(
+      {
+        success: false,
+        status: run.status,
+        progress: run.progress,
+        error: { code: 'RUN_IN_PROGRESS', message: 'Run is still in progress' },
+      },
+      202,
+    );
   }
 
   return c.json({
     success: run.status === 'completed',
     status: run.status,
     outputs: run.outputs,
-    artifacts: run.artifacts?.map(a => ({
+    artifacts: run.artifacts?.map((a) => ({
       id: a.id,
       name: a.name,
       type: a.type,
       format: a.format,
+      filename: a.filename || `${a.name}.${a.format}`,
+      mimeType: a.mimeType || mimeForFormat(a.format),
       size: a.size,
       downloadUrl: `/api/v1/runs/${runId}/artifacts/${a.id}`,
     })),
+    ...(run.artifacts && run.artifacts.length > 0
+      ? { bundleUrl: `/api/v1/runs/${runId}/artifacts.zip` }
+      : {}),
+    ...(run.stats ? { stats: run.stats } : {}),
     executionTimeMs: run.executionTimeMs,
     error: run.error,
   });
 });
 
 /**
- * GET /api/v1/runs/:runId/artifacts/:artifactId - Download an artifact
+ * GET /api/v1/runs/:runId/artifacts.zip - Download all artifacts of a run as one ZIP archive
+ */
+apiV1Router.get('/runs/:runId/artifacts.zip', requireScopes('run:read'), async (c) => {
+  const runId = c.req.param('runId');
+  const auth = c.get('auth');
+
+  const run = await executionService.getRun(runId);
+  if (!run || !canAccessFlow(auth, run.flowId)) {
+    return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
+  }
+
+  if (!run.artifacts || run.artifacts.length === 0) {
+    return c.json(
+      { success: false, error: { code: 'ARTIFACT_NOT_FOUND', message: 'Run produced no artifacts' } },
+      404,
+    );
+  }
+
+  const zipBytes = buildArtifactsZip(run.artifacts);
+  return new Response(Buffer.from(zipBytes), {
+    headers: {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="run-${runId.slice(0, 8)}-artifacts.zip"`,
+      'Content-Length': String(zipBytes.byteLength),
+    },
+  });
+});
+
+/**
+ * GET /api/v1/runs/:runId/artifacts/:artifactId - Download a single artifact
  */
 apiV1Router.get('/runs/:runId/artifacts/:artifactId', requireScopes('run:read'), async (c) => {
   const runId = c.req.param('runId');
@@ -528,57 +795,27 @@ apiV1Router.get('/runs/:runId/artifacts/:artifactId', requireScopes('run:read'),
   const auth = c.get('auth');
 
   const run = await executionService.getRun(runId);
-  
-  if (!run) {
+  if (!run || !canAccessFlow(auth, run.flowId)) {
     return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
   }
 
-  if (!canAccessFlow(auth, run.flowId)) {
-    return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
-  }
-
-  const artifact = run.artifacts?.find(a => a.id === artifactId);
-  
+  const artifact = run.artifacts?.find((a) => a.id === artifactId);
   if (!artifact) {
     return c.json({ success: false, error: { code: 'ARTIFACT_NOT_FOUND', message: 'Artifact not found' } }, 404);
   }
-
   if (!artifact.data) {
     return c.json({ success: false, error: { code: 'ARTIFACT_NO_DATA', message: 'Artifact has no data' } }, 404);
   }
 
-  // Determine content type based on format
-  const contentTypes: Record<string, string> = {
-    'nbt': 'application/octet-stream',
-    'schem': 'application/octet-stream',
-    'schematic': 'application/octet-stream',
-    'json': 'application/json',
-    'png': 'image/png',
-    'jpg': 'image/jpeg',
-    'jpeg': 'image/jpeg',
-    'txt': 'text/plain',
-    'csv': 'text/csv',
-  };
-
-  const contentType = contentTypes[artifact.format] || 'application/octet-stream';
-  const filename = `${artifact.name}.${artifact.format}`;
-
-  // Handle base64 encoded data or raw string
-  let data: Buffer | string = artifact.data;
-  if (typeof artifact.data === 'string' && artifact.type !== 'data') {
-    // Assume base64 encoded for binary types
-    try {
-      data = Buffer.from(artifact.data, 'base64');
-    } catch {
-      data = artifact.data;
-    }
-  }
+  const contentType = artifact.mimeType || mimeForFormat(artifact.format);
+  const filename = artifact.filename || `${artifact.name}.${artifact.format}`;
+  const data = Buffer.from(artifact.data, 'base64');
 
   return new Response(data, {
     headers: {
       'Content-Type': contentType,
       'Content-Disposition': `attachment; filename="${filename}"`,
-      'Content-Length': String(artifact.size || (typeof data === 'string' ? data.length : data.byteLength)),
+      'Content-Length': String(data.byteLength),
     },
   });
 });
@@ -591,22 +828,22 @@ apiV1Router.delete('/runs/:runId', requireScopes('run:cancel'), async (c) => {
   const auth = c.get('auth');
 
   const run = await executionService.getRun(runId);
-  
-  if (!run) {
-    return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
-  }
-
-  if (!canAccessFlow(auth, run.flowId)) {
+  if (!run || !canAccessFlow(auth, run.flowId)) {
     return c.json({ success: false, error: { code: 'RUN_NOT_FOUND', message: 'Run not found' } }, 404);
   }
 
   const cancelled = await executionService.cancelRun(runId);
-  
   if (!cancelled) {
-    return c.json({ 
-      success: false, 
-      error: { code: 'EXECUTION_CANCELLED', message: 'Run cannot be cancelled (already completed or not running)' } 
-    }, 400);
+    return c.json(
+      {
+        success: false,
+        error: {
+          code: 'EXECUTION_CANCELLED',
+          message: 'Run cannot be cancelled (already completed or not running)',
+        },
+      },
+      400,
+    );
   }
 
   return c.json({ success: true, message: 'Run cancelled' });
@@ -624,19 +861,21 @@ apiV1Router.post('/auth/keys', async (c) => {
   const { name, scopes, flowIds, maxTtl, expiresIn } = body;
 
   if (!name || !scopes || !Array.isArray(scopes)) {
-    return c.json({ 
-      success: false, 
-      error: { code: 'INVALID_INPUT', message: 'Name and scopes are required' } 
-    }, 400);
+    return c.json(
+      {
+        success: false,
+        error: { code: 'INVALID_INPUT', message: 'Name and scopes are required' },
+      },
+      400,
+    );
   }
 
   const { key, prefix, hash } = await generateApiKey();
   const now = new Date();
   const expiresAt = expiresIn ? new Date(now.getTime() + expiresIn * 1000) : undefined;
-
   const apiKeyId = crypto.randomUUID();
 
-  await db.insert(require('../db/index.js').apiKeys).values({
+  await db.insert(apiKeys).values({
     id: apiKeyId,
     name,
     keyHash: hash,
@@ -649,19 +888,22 @@ apiV1Router.post('/auth/keys', async (c) => {
     isActive: true,
   });
 
-  return c.json({
-    success: true,
-    apiKey: {
-      id: apiKeyId,
-      key, // Only returned on creation!
-      prefix,
-      name,
-      scopes,
-      flowIds,
-      maxTtl,
-      expiresAt: expiresAt?.toISOString(),
+  return c.json(
+    {
+      success: true,
+      apiKey: {
+        id: apiKeyId,
+        key,
+        prefix,
+        name,
+        scopes,
+        flowIds,
+        maxTtl,
+        expiresAt: expiresAt?.toISOString(),
+      },
     },
-  }, 201);
+    201,
+  );
 });
 
 /**
@@ -670,16 +912,18 @@ apiV1Router.post('/auth/keys', async (c) => {
 apiV1Router.post('/auth/token', requireAuth, async (c) => {
   const auth = c.get('auth');
   const body = await c.req.json().catch(() => ({}));
-  const { expiresIn = 3600 } = body; // Default 1 hour
+  const { expiresIn = 3600 } = body;
 
   if (!auth.apiKey) {
-    return c.json({ 
-      success: false, 
-      error: { code: 'INVALID_INPUT', message: 'API key authentication required to get JWT' } 
-    }, 400);
+    return c.json(
+      {
+        success: false,
+        error: { code: 'INVALID_INPUT', message: 'API key authentication required to get JWT' },
+      },
+      400,
+    );
   }
 
-  // Calculate expiration (respect maxTtl)
   let exp = Math.floor(Date.now() / 1000) + expiresIn;
   if (auth.maxTtl && expiresIn > auth.maxTtl) {
     exp = Math.floor(Date.now() / 1000) + auth.maxTtl;
