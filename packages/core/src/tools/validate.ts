@@ -1,13 +1,19 @@
 import { assetBytes } from './assets.js';
 import { DEFAULT_PALETTE, validateValue, type FlowType } from '../types/flow-type.js';
-import { fieldLabel, getFlowContract, isFieldVisible, type Graph } from '../interface/index.js';
+import { fieldLabel, getFlowContract, isFieldVisible, type BlockCatalog, type Graph } from '../interface/index.js';
+
+export interface ValidateInputsOptions {
+  /** When given, block ids and palette presets are checked against Nucleation's block table. */
+  catalog?: BlockCatalog;
+}
 
 /**
  * Check caller-supplied values against a flow's contract and return the full
  * set of inputs to run with. The editor, the browser player, the CLI and the
- * server all enforce the contract through this one function.
+ * server all enforce the contract through this one function. The contract
+ * functions stay synchronous: without a catalog only shapes are checked.
  */
-export function validateInputs(flow: Graph, values: Record<string, unknown>): Record<string, unknown> {
+export function validateInputs(flow: Graph, values: Record<string, unknown>, options: ValidateInputsOptions = {}): Record<string, unknown> {
   const contract = getFlowContract(flow);
   const result: Record<string, unknown> = { ...contract.defaults, ...values };
   for (const name of Object.keys(values)) {
@@ -34,6 +40,8 @@ export function validateInputs(flow: Graph, values: Record<string, unknown>): Re
     const invalid = validateValue(type, value);
     if (invalid) throw new Error(type.kind === 'number' ? `${label} is outside the allowed range.` : `${label}: ${invalid}.`);
     result[name] = value = validateFileValues(type, value, label);
+    const blockProblem = options.catalog?.check(type, value);
+    if (blockProblem) throw new Error(`${label}: ${blockProblem}.`);
     if (type.kind === 'palette') {
       const p = { ...DEFAULT_PALETTE, ...(value as object) };
       result[name] = p;

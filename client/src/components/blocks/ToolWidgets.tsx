@@ -1,27 +1,14 @@
 import { useId, useEffect, useMemo, useState, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { DEFAULT_PALETTE, bytesToBase64, detectFormatFromExtension, type PaletteChoice } from "@flow/core";
+import { DEFAULT_PALETTE, PALETTE_PRESETS, bytesToBase64, detectFormatFromExtension, type PaletteChoice } from "@flow/core";
+import { loadPickerBlocks, loadPresetBlockIds, type PickerBlock } from "../../lib/blockData";
 import type { WidgetProps } from "./registry";
 
 const field =
     "w-full rounded border border-white/15 bg-neutral-950 px-2 py-1.5 text-xs text-neutral-200";
 const button =
     "rounded border border-white/15 px-3 py-1.5 text-xs hover:bg-white/10 disabled:opacity-40";
-interface Block {
-    id: string;
-    name: string;
-    color: number[];
-    kind: string;
-    tags: string[];
-}
-async function readJson(url: string) {
-    const res = await fetch(url, {
-        credentials: "include",
-        headers: { Accept: "application/json" },
-    });
-    if (!res.ok) throw new Error("Could not load block data. Try again.");
-    return res.json();
-}
+type Block = PickerBlock;
 function normalize(value: unknown): PaletteChoice {
     const p =
         value && typeof value === "object"
@@ -36,8 +23,11 @@ function normalize(value: unknown): PaletteChoice {
     };
 }
 
-export function PaletteWidget({ value, onChange }: WidgetProps) {
+export function PaletteWidget({ value, onChange, type }: WidgetProps) {
     const choice = normalize(value);
+    // The author may restrict which presets a field offers; the current choice always stays listed.
+    const allowed = type.kind === "palette" ? type.presets : undefined;
+    const presets = PALETTE_PRESETS.filter((p) => !allowed?.length || allowed.includes(p.id) || p.id === choice.preset);
     const blockListId = useId();
     const [open, setOpen] = useState(false),
         [query, setQuery] = useState(""),
@@ -56,14 +46,14 @@ export function PaletteWidget({ value, onChange }: WidgetProps) {
     });
     const catalogue = useQuery<{ blocks: Block[]; kinds: string[] }>({
         queryKey: ["tool-blocks"],
-        queryFn: () => readJson("/api/tools/blocks"),
+        // Block data comes from Nucleation in the page, not from a server.
+        queryFn: loadPickerBlocks,
         staleTime: 86400000,
         enabled: open,
     });
     const preset = useQuery<{ ids: string[] }>({
         queryKey: ["tool-preset", choice.preset],
-        queryFn: () =>
-            readJson(`/api/tools/presets/${encodeURIComponent(choice.preset)}`),
+        queryFn: () => loadPresetBlockIds(choice.preset),
         staleTime: 86400000,
         enabled: open && choice.preset !== "custom",
     });
@@ -133,17 +123,7 @@ export function PaletteWidget({ value, onChange }: WidgetProps) {
                         })
                     }
                 >
-                    {Object.entries({
-                        solid: "Solid blocks",
-                        materials: "Solid + glass",
-                        survival: "Survival",
-                        concrete: "Concrete",
-                        wool: "Wool",
-                        terracotta: "Terracotta",
-                        wood: "Wood",
-                        grayscale: "Grayscale",
-                        custom: "Custom selection",
-                    }).map(([id, label]) => (
+                    {presets.map(({ id, label }) => (
                         <option key={id} value={id}>
                             {label}
                         </option>

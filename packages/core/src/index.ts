@@ -251,7 +251,7 @@ export {
 } from './worker/index.js';
 
 // Version
-export { validateInputs } from './tools/validate.js';
+export { validateInputs, type ValidateInputsOptions } from './tools/validate.js';
 export { FlowToolClient } from './tools/ToolClient.js';
 export { lintTool, hasLintErrors, toolRuntime, TOOL_RUNTIMES, REMOTE_INPUT_KINDS, IMPLICIT_ANY_CODES, MAX_TOOL_TIMEOUT_SECONDS, type ToolLintIssue, type CodeDiagnostic, type LintToolOptions, type ToolRuntime } from './tools/lint.js';
 export { toolOutputPorts, type ToolOutputPort, type ToolOutputKind } from './tools/outputs.js';

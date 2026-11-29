@@ -24,6 +24,8 @@ import {
   extractWireMeta,
   getFlowContract,
   assertFlowFormat,
+  blockCatalog,
+  validateInputs,
   fieldLabel,
   initializeSchematicProvider,
   isSimpleScriptSource,
@@ -365,6 +367,19 @@ export async function runFlow(
       mergedInputs[targetKey] = normalizeOverrideValue(rawVal, field?.type?.kind);
     }
   }
+
+  // Enforce the contract on what will actually run: ranges, choices, required
+  // fields, and (when Nucleation is loaded) block ids and palette presets
+  // against its block table.
+  let catalog;
+  try {
+    const nuc = loadedNucleationModule();
+    catalog = nuc ? blockCatalog(nuc) : undefined;
+  } catch {
+    catalog = undefined;
+  }
+  const contractValues = Object.fromEntries(Object.entries(mergedInputs).filter(([key]) => byName.has(key)));
+  Object.assign(mergedInputs, validateInputs(flow as any, contractValues, { catalog }));
 
   const logs: LogEntry[] = [];
   const logger = createLogger((entry) => {

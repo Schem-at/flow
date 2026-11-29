@@ -421,3 +421,31 @@ return { area: tower.height * tower.width };
     expect(info.inputs.map((i) => [i.name, i.section])).toEqual([['height', 'Tower'], ['width', 'Tower']]);
   });
 });
+
+describe('contract enforcement at run time', () => {
+  const flow = (): FlowLike => ({
+    format: 3,
+    nodes: [
+      { id: 'h', type: 'input', data: { field: { name: 'height', label: 'Height', type: { kind: 'number', integer: true, min: 3, max: 64, default: 8 } } } },
+      { id: 'b', type: 'input', data: { field: { name: 'block', label: 'Block', type: { kind: 'block', tag: 'wool', default: 'minecraft:white_wool' } } } },
+      { id: 's', type: 'script', data: { label: 'Echo', code: "\nconst height = input.number('height', 8);\nconst block = input.block('block', 'white_wool');\nreturn { out: block + ':' + height };\n" } },
+      { id: 'o', type: 'output', data: { label: 'out' } },
+    ],
+    edges: [
+      { source: 'h', target: 's', targetHandle: 'height' },
+      { source: 'b', target: 's', targetHandle: 'block' },
+      { source: 's', target: 'o' },
+    ],
+  });
+
+  it('runs with defaults and with valid values', async () => {
+    expect((await runFlow(flow())).primaryOutput).toBe('minecraft:white_wool:8');
+    expect((await runFlow(flow(), { inputs: { height: 20, block: 'red_wool' } })).primaryOutput).toBe('minecraft:red_wool:20');
+  });
+
+  it('rejects a value outside the declared range, a fraction for a whole number, and a block outside the tag', async () => {
+    await expect(runFlow(flow(), { inputs: { height: 999 } })).rejects.toThrow('Height is outside the allowed range.');
+    await expect(runFlow(flow(), { inputs: { height: 4.5 } })).rejects.toThrow('Height is outside the allowed range.');
+    await expect(runFlow(flow(), { inputs: { block: 'minecraft:stone' } })).rejects.toThrow('Block: "minecraft:stone" is not in the wool tag.');
+  });
+});

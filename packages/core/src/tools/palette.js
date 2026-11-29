@@ -12,8 +12,11 @@
  *     blockIdsJson(), filters in JS, and rebuilds with Palette.fromBlockIds().
  */
 
-const PRESET_STATICS = {
+export const PRESET_STATICS = {
     solid: 'solid',
+    all: 'all',
+    structural: 'structural',
+    decorative: 'decorative',
     materials: 'materials',
     concrete: 'concrete',
     wool: 'wool',
