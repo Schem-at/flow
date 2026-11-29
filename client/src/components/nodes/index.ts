@@ -4,11 +4,8 @@
 
 import CodeNode from './CodeNode';
 import InputNode from './InputNode';
-import FormNode from './FormNode';
 import OutputNode from './OutputNode';
 import ViewerNode from './ViewerNode';
-import FileInputNode from './FileInputNode';
-import SubflowNode from './SubflowNode';
 import AssetNode from './AssetNode';
 import CommentNode from './CommentNode';
 import FrameNode from './FrameNode';
@@ -51,9 +48,6 @@ export const nodeTypes = {
   // Unified input node - handles primitive data types
   input: wrap(InputNode),
 
-  // Dense multi-field input form (expands to input + bundle nodes at compile)
-  form: wrap(FormNode),
-
   // Unified preview node (compact wire tap <-> expanded 3D/image/table viewer)
   preview: wrap(PreviewNode),
   // Viewer node - accepts any input (expanded alias)
@@ -61,9 +55,6 @@ export const nodeTypes = {
 
   // Bundled binary asset (saved inside the flow)
   asset: wrap(AssetNode),
-
-  // Subflow node - embedded reusable flows (auto-lowered to group at compile)
-  subflow: wrap(SubflowNode),
 
   // Meta / visual-tidiness nodes
   comment: wrap(CommentNode),     // sticky note (decorative)
@@ -76,7 +67,7 @@ export const nodeTypes = {
   unbundle: wrap(UnbundleNode),   // splits an object into named outputs
   inspect: wrap(InspectNode),     // transparent value tap with a live preview
 
-  // Group / subflow meta-node (collapsed nested subgraph)
+  // Group meta-node (collapsed nested subgraph)
   group: wrap(GroupNode),
 
   // Control-flow meta-nodes
@@ -87,4 +78,4 @@ export const nodeTypes = {
 
 };
 
-export { CodeNode, InputNode, OutputNode, ExportNode, ViewerNode, PreviewNode, FileInputNode, SubflowNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, BranchNode, MapNode, RepeatNode };
+export { CodeNode, InputNode, OutputNode, ExportNode, ViewerNode, PreviewNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, BranchNode, MapNode, RepeatNode };

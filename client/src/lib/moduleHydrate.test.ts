@@ -73,7 +73,7 @@ describe('hydrateModuleToGroup', () => {
     );
     const flow: FlowLike = {
       nodes: [
-        { id: 'in', type: 'input', data: { label: 'x', value: 5 } },
+        { id: 'in', type: 'input', data: { field: { name: 'x', type: { kind: 'number', default: 5 } } } },
         { id: 'mod', type: 'group', data: { label: 'inc', ...g } },
         { id: 'out', type: 'output', data: { label: 'y' } },
       ],

@@ -1,6 +1,7 @@
 /**
  * Save the editor's flow to the platform API (`/api/flows`).
  */
+import { toStoredFlow } from './storedFlow';
 
 export interface SavedFlow {
   id: string;
@@ -82,6 +83,7 @@ function failure(status: number, error: string | undefined, fallback: string): S
  *                              was unknown and the PUT is refused as "Not authorized".
  */
 export async function saveFlow(flowData: FlowPayload, options: SaveFlowOptions): Promise<SaveOutcome> {
+  flowData = toStoredFlow(flowData);
   const { flowId, canEdit, serverUrl } = options;
   const fetchImpl = options.fetchImpl ?? fetch;
 

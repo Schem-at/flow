@@ -36,7 +36,7 @@ export function resumeTool(
         nodes.push({
             id: key,
             type: "input",
-            data: { label: key, value: null, fieldType: { kind: "unknown" } },
+            data: { field: { name: key, type: { kind: "unknown" } } },
         });
         edge.source = key;
         edge.sourceHandle = "value";

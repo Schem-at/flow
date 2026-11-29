@@ -1,6 +1,6 @@
 import { it, expect } from 'vitest';
 import { compileFlow } from '@flow/core';
-const graphs = import.meta.glob('../../../tools/*.json', { eager: true, import: 'default' });
+const graphs = import.meta.glob('../../../flows/*.json', { eager: true, import: 'default' });
 it.each(Object.entries(graphs))('%s uses ports that exist in the editor', (_path, value) => {
   const graph = value as any;
   expect(() => compileFlow(graph)).not.toThrow();
@@ -12,7 +12,7 @@ it.each(Object.entries(graphs))('%s uses ports that exist in the editor', (_path
 });
 
 it('the statue wires every public input into its graph and records the selected format', () => {
-  const graph = graphs['../../../tools/skin-statue.json'] as any;
+  const graph = graphs['../../../flows/skin-statue.json'] as any;
   for (const node of graph.nodes.filter((n: any) => n.type === 'input')) {
     expect(graph.edges.some((e: any) => e.source === node.id), `${node.id} must affect the graph`).toBe(true);
   }

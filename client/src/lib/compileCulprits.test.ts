@@ -5,7 +5,7 @@ const nodes = [
   { id: 'a', type: 'code', data: { code: 'good a' } },
   { id: 'b', type: 'code', data: { code: 'BAD b' } },
   { id: 'c', type: 'code', data: { code: 'good c' } },
-  { id: 'in', type: 'input', data: {} },
+  { id: 'in', type: 'input', data: { field: { name: 'in', type: { kind: 'string' } } } },
 ];
 
 // Fake compiler: throws only for the source containing "BAD".

@@ -7,7 +7,7 @@ import {
     hashFlow,
     SynthaseService,
     toolOutputPorts,
-    validateToolInputs,
+    validateInputs,
     type SchematicExportFormat,
     type ToolOutputPort,
 } from "@flow/core";
@@ -134,7 +134,7 @@ export async function executeTool(
     report(0.06, "Checking inputs");
     let values: Record<string, unknown>;
     try {
-        values = validateToolInputs(graph, inputs);
+        values = validateInputs(graph, inputs);
     } catch (error) {
         throw new ToolRunError("validation", (error as Error).message);
     }

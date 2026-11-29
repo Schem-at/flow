@@ -58,7 +58,7 @@ test('native animation and schematic objects survive structured-clone round trip
 for (const id of ['sdf-playground', 'build-animation', 'building-footprints', 'circuit-lab']) {
   test(`native showcase ${id} executes its graph`, async () => {
     const { compileFlow } = await import('../../packages/core/src/compile/flow-compiler');
-    const graph = JSON.parse(await readFile(new URL(`../../tools/${id}.json`, import.meta.url), 'utf8'));
+    const graph = JSON.parse(await readFile(new URL(`../../flows/${id}.json`, import.meta.url), 'utf8'));
     const context = await createDefaultRegistry().createContext({ kind: 'node' });
     const result = await new SynthaseService(context).executeScript(compileFlow(graph).source, {});
     if (!result.success) throw new Error(result.error?.message);
@@ -76,7 +76,7 @@ for (const [id, fixture, input, dimensions] of [
 ] as const) {
   test(`official ${id} runs in a one-shot worker`, async () => {
     const { runInExecutionWorker } = await import('../src/services/workerExecutor');
-    const graph = JSON.parse(await readFile(new URL(`../../tools/${id}.json`, import.meta.url), 'utf8'));
+    const graph = JSON.parse(await readFile(new URL(`../../flows/${id}.json`, import.meta.url), 'utf8'));
     const file = await readFile(new URL(`../../../tests/fixtures/tools/${fixture}`, import.meta.url));
     const run: any = await runInExecutionWorker({ kind: 'tool', graph, inputs: { ...input, file: { base64: file.toString('base64') } }, timeout: 10000 }, { timeoutMs: 15000 });
     const result = run.legacy;
@@ -93,7 +93,7 @@ test('skin graph resolves an asset and exports a statue', async () => {
   const prior = process.env.SCHEMATI_URL;
   process.env.SCHEMATI_URL = `http://127.0.0.1:${server.port}`;
   try {
-    const graph = JSON.parse(await readFile(new URL('../../tools/skin-statue.json', import.meta.url), 'utf8'));
+    const graph = JSON.parse(await readFile(new URL('../../flows/skin-statue.json', import.meta.url), 'utf8'));
     const output: any = (await executeTool(graph, { username: 'Fixture' }, 10000)).legacy;
     expect(output.metadata.dimensions).toEqual([16, 32, 8]);
     expect(output.metadata.block_count).toBeGreaterThan(0);
@@ -108,7 +108,7 @@ test('native transform graph rotates a saved schematic', async () => {
   const context = await createDefaultRegistry().createContext({ kind: 'node' });
   const N = context.Nucleation as any;
   const schematic = N.Schematic.create('bar'); schematic.setBlocks([0,0,0,1,0,0], 'minecraft:stone');
-  const graph = JSON.parse(await readFile(new URL('../../tools/internal/transform.json', import.meta.url), 'utf8'));
+  const graph = JSON.parse(await readFile(new URL('../../flows/internal/transform.json', import.meta.url), 'utf8'));
   const output: any = (await executeTool(graph, { file: { base64: schematic.toSchematicB64() }, rotate: [0,90,0] }, 10000)).legacy;
   expect(output.metadata.dimensions).toEqual([1,1,2]);
 });

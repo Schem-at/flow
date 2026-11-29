@@ -25,11 +25,17 @@ import type {
   MapNodeData,
   GroupNodeLike,
   GroupEdge,
+  FlowField,
+  FlowInterface,
 } from '@flow/core';
 import {
-  migrateLegacyNodeTypes,
-  extractSubflowConfig,
-  inputFieldType,
+  FLOW_FORMAT,
+  INPUT_NODE_TYPES,
+  assertFlowFormat,
+  fieldOf,
+  fieldDefault,
+  isFieldNode,
+  normalizeInterface,
   isTypeCompatible,
   groupNodes as deriveGroup,
   ungroup as inlineGroup,
@@ -41,15 +47,6 @@ import {
 // ============================================================================
 
 export type NodeExecutionStatus = 'idle' | 'pending' | 'running' | 'completed' | 'error' | 'stale' | 'cached';
-
-export type InputWidgetType = 
-  | 'number'        // Standard number input
-  | 'slider'        // Range slider
-  | 'text'          // Single line text
-  | 'textarea'      // Multi-line text
-  | 'boolean'       // Toggle switch
-  | 'select'        // Dropdown
-  | 'color';        // Color picker
 
 export interface ExecutionError {
   message: string;
@@ -86,9 +83,7 @@ export interface FlowNode extends Node {
     height?: number;
     io?: IODefinition;
     contract?: BlockContract;
-    inputName?: string;
     fieldType?: FlowType;  // v2 blocks: FlowType contract (drives ports)
-    toolField?: import('@flow/core').ToolFieldPresentation;
     moduleRef?: {              // Shared-module reference for code nodes
       id: string;
       slug: string;
@@ -96,22 +91,16 @@ export interface FlowNode extends Node {
       pinned?: boolean;
     };
     config?: Record<string, unknown>;
-    // Input node specific
-    dataType?: 'number' | 'string' | 'boolean';  // The actual data type
-    inputType?: 'number' | 'text' | 'boolean';   // Legacy support
-    widgetType?: InputWidgetType;                 // How to display/input
-    isConstant?: boolean;      // If true, not exposed in API
-    min?: number;              // For number/slider
-    max?: number;              // For number/slider
-    step?: number;             // For number/slider
-    options?: string[];        // For select
-    placeholder?: string;      // For text inputs
-    description?: string;      // Input description
+    /** Input nodes: the one definition of the field (name, label, type with default and constraints). */
+    field?: FlowField;
+    isConstant?: boolean;      // Input nodes: baked into the flow, not exposed
+    // Constant nodes: the literal's type.
+    dataType?: 'number' | 'string' | 'boolean';
     // Bundle / unbundle (object meta-nodes): named field list. For a bundle
     // each field is an INPUT port (packed into one object); for an unbundle
     // each field is an OUTPUT port (plucked off the incoming object).
     bundleFields?: Array<{ name: string }>;
-    // Group / subflow / map / repeat meta-nodes: embedded subgraph + boundary contract.
+    // Group / map / repeat meta-nodes: embedded subgraph + boundary contract.
     subgraph?: GroupNodeData['subgraph'];
     groupInputs?: GroupNodeData['groupInputs'];
     groupOutputs?: GroupNodeData['groupOutputs'];
@@ -132,9 +121,6 @@ export interface FlowNode extends Node {
     filename?: string;
     // Switch / select meta-node: number of `case` input ports (default 2).
     caseCount?: number;
-    // Form meta-node: dense multi-field input form (expands to input + bundle).
-    fields?: import('@flow/core').FormField[];
-    bundle?: { enabled?: boolean; name?: string };
     // Map / iterate meta-node: body boundary contract (reuses the subgraph shape
     // above). `item`/`index` are body INPUTS; `result` (resultPort) is collected.
     bodyInputs?: MapNodeData['bodyInputs'];
@@ -143,37 +129,10 @@ export interface FlowNode extends Node {
     // Viewer node specific
     passthrough?: boolean;     // If true, viewer passes value to output
     // File input/output node specific
-    fileData?: unknown;        // Loaded file data (DataValue)
     fileName?: string;         // Original filename
     customFileName?: string;   // Custom output filename
-    acceptedTypes?: string[];  // Accepted data categories for file input
     outputFormat?: string;     // Override output format
-    // Subflow node specific
-    flowId?: string;           // Reference to source flow
-    flowDefinition?: FlowData; // Embedded flow definition
-    expanded?: boolean;        // Whether subflow internals are shown
     isResizable?: boolean;    // Whether viewer node is resizable
-    subflowConfig?: {          // Subflow port configuration
-      nodeName: string;
-      category?: string;
-      color?: string;
-      icon?: string;
-      version?: string;
-      inputs: Array<{
-        id: string;
-        name: string;
-        type: string;
-        description?: string;
-        defaultValue?: unknown;
-        required?: boolean;
-      }>;
-      outputs: Array<{
-        id: string;
-        name: string;
-        type: string;
-        description?: string;
-      }>;
-    };
   };
 }
 
@@ -192,6 +151,8 @@ interface FlowState {
   flowName: string;
   flowMetadata: FlowData['metadata'];
   flowVersion: string;
+  /** Sections and order of the inputs and outputs (`flow.interface`); read it through normalizeInterface. */
+  flowInterface: FlowInterface | undefined;
   nodes: FlowNode[];
   edges: Edge[];
   
@@ -225,6 +186,7 @@ interface FlowState {
   // Actions
   setFlowId: (id: string | null) => void;
   setFlowName: (name: string) => void;
+  setFlowInterface: (flowInterface: FlowInterface | undefined) => void;
   setNodes: (nodes: FlowNode[]) => void;
   setEdges: (edges: Edge[]) => void;
   onNodesChange: OnNodesChange<FlowNode>;
@@ -237,7 +199,7 @@ interface FlowState {
   deleteNode: (nodeId: string) => void;
   selectNode: (nodeId: string | null) => void;
 
-  // Group / subflow meta-node
+  // Group meta-node
   /** Collapse the given (or currently-selected) nodes into one group node. */
   groupSelected: (nodeIds?: string[]) => string | null;
   /** Inline a group node's subgraph back into the parent flow. */
@@ -288,32 +250,27 @@ interface FlowState {
   canUndo: () => boolean;
   canRedo: () => boolean;
   pushHistory: () => void;  // Manually push current state to history
-  
-  // Subflow operations
-  savedSubflows: SavedSubflow[];
-  saveAsSubflow: (name: string, category?: string) => SavedSubflow | null;
-  loadSubflows: () => void;
-  deleteSubflow: (id: string) => void;
-  addSubflowNode: (subflow: SavedSubflow, position: { x: number; y: number }) => void;
-}
-
-/**
- * A saved subflow that can be used as a node
- */
-export interface SavedSubflow {
-  id: string;
-  name: string;
-  category: string;
-  version: string;
-  flowDefinition: FlowData;
-  config: import('@flow/core').SubflowConfig;
-  createdAt: number;
-  updatedAt: number;
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/** The declared type of an input node, or null while it has no field. */
+function inputNodeType(node: FlowNode): FlowType | null {
+  try { return fieldOf(node).type; } catch { return null; }
+}
+
+/** What an input node emits in the editor: the canvas value when set, else the field's default. */
+export function canvasValue(node: { id: string; type?: string; data: Record<string, any> }): unknown {
+  if (node.data.value !== undefined) return node.data.value;
+  try { return fieldDefault(fieldOf(node)); } catch { return undefined; }
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
+}
 
 /**
  * Get all downstream nodes from a given node
@@ -360,6 +317,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   flowName: 'Untitled Tool',
   flowMetadata: {},
   flowVersion: '1.0.0',
+  flowInterface: undefined,
   nodes: initialNodes,
   edges: initialEdges,
   
@@ -387,6 +345,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   // Setters
   setFlowId: (id) => set({ flowId: id }),
   setFlowName: (name) => set({ flowName: name }),
+  setFlowInterface: (flowInterface) => set({ flowInterface }),
   setNodes: (nodes) => set({ nodes }),
   setEdges: (edges) => set({ edges }),
 
@@ -513,12 +472,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       if (contract && handle) {
         return (direction === 'source' ? contract.outputs : contract.inputs)[handle] ?? null;
       }
-      if (node.type === 'input') {
-        const dataType = data.dataType as string | undefined;
-        if (dataType === 'number') return { kind: 'number' };
-        if (dataType === 'boolean') return { kind: 'boolean' };
-        if (dataType === 'string') return { kind: 'string' };
-      }
+      if (isFieldNode(node)) return inputNodeType(node);
       if (node.type === 'asset' && direction === 'source') {
         const assetKind = data.assetKind as string | undefined;
         if (assetKind === 'image') return { kind: 'image' };
@@ -586,33 +540,33 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   updateNodeData: (nodeId, data) => {
     const state = get();
     const node = state.nodes.find(n => n.id === nodeId);
-    const isInputNode = node?.type === 'input' || node?.type === 'file_input';
+    const isInputNode = isFieldNode(node);
     // Constant nodes are value producers too — the compiler bakes their `value`
     // as a literal, so a value change must re-run the flow in live mode exactly
     // like an input node (otherwise tweaking a constant does nothing live).
     const isValueNode = isInputNode || node?.type === 'constant';
-    // Form nodes are value producers too (they expand to input + bundle nodes at
-    // compile), but their values live under `fields`/`bundle`, not `value` — so a
-    // field tweak must invalidate + re-run in live mode just like an input.
-    const isFormNode = node?.type === 'form';
-    const formChanged = isFormNode && ('fields' in data || 'bundle' in data);
 
     // For input/constant nodes, update the cache with the new value immediately
     // For code nodes, invalidate on code changes
     const shouldInvalidate = 'code' in data && !isValueNode;
     
-    set({
-      nodes: renameInputConditions(state.nodes, state.nodes.map((node) =>
-        node.id === nodeId
-          ? { ...node, data: { ...node.data, ...data } }
-          : node
-      )),
-    });
+    const nextNodes = renameInputConditions(state.nodes, state.nodes.map((node) =>
+      node.id === nodeId
+        ? { ...node, data: { ...node.data, ...data } }
+        : node
+    ));
+    set({ nodes: nextNodes });
     
-    // For input/constant nodes with value changes, update cache and invalidate
-    // downstream. Also check if we should trigger live execution.
-    if ((isValueNode && 'value' in data) || formChanged) {
-      if (isValueNode && 'value' in data) get().setNodeOutput(nodeId, { output: data.value });
+    // What an input node emits is its canvas value, or its field's default when
+    // none is set — so a change to either one re-runs downstream. Other edits
+    // to the field (label, description, layout) change nothing that runs.
+    const updated = nextNodes.find(n => n.id === nodeId);
+    const emitsDifferently = isInputNode && 'field' in data && !!node && !!updated
+      && (!sameValue(canvasValue(node), canvasValue(updated)) || node.data.field?.name !== updated.data.field?.name);
+    const valueChanged = isValueNode && ('value' in data || emitsDifferently);
+    if (valueChanged) {
+      const output = isInputNode && updated ? canvasValue(updated) : data.value;
+      get().setNodeOutput(nodeId, { output });
       get().invalidateDownstream(nodeId);
 
       // Emit event for live execution if in live mode (debounced)
@@ -680,7 +634,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     set({ selectedNodeId: nodeId });
   },
 
-  // ── Group / subflow meta-node ───────────────────────────────────────────
+  // ── Group meta-node ───────────────────────────────────────────
   groupSelected: (nodeIds) => {
     const state = get();
     // Resolve the selection: explicit ids → React Flow `selected` → single sel.
@@ -690,62 +644,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     if (ids.length === 0) return null;
 
     const byId = new Map(state.nodes.map((n) => [n.id, n]));
-
-    // All-inputs selection → collapse into a dense FORM node (each input becomes
-    // a field; its outgoing edges rewire to the form's per-field handle). Denser
-    // than N input nodes; folds identically via expandFormNodes.
-    const selectedNodes = ids.map((id) => byId.get(id)).filter((n): n is FlowNode => !!n);
-    if (selectedNodes.length >= 2 && selectedNodes.every((n) => n.type === 'input')) {
-      if (!state.isUndoRedoing) get().pushHistory();
-      const formId = nextGroupId();
-      const usedNames = new Set<string>();
-      const fieldNameById = new Map<string, string>();
-      const fields = selectedNodes.map((n) => {
-        const base = String(n.data.label || 'field').replace(/\s+/g, '_').replace(/[^\w]/g, '') || 'field';
-        let name = base, k = 2;
-        while (usedNames.has(name)) name = `${base}_${k++}`;
-        usedNames.add(name);
-        fieldNameById.set(n.id, name);
-        const hasOpts = Array.isArray(n.data.options) && (n.data.options as unknown[]).length > 0;
-        const dataType = hasOpts ? ('enum' as const) : ((n.data.dataType as 'number' | 'string' | 'boolean' | undefined) ?? 'string');
-        const wt = n.data.widgetType;
-        const widgetType =
-          wt === 'slider' ? ('slider' as const)
-          : (hasOpts || wt === 'select') ? ('select' as const)
-          : dataType === 'boolean' ? ('toggle' as const)
-          : dataType === 'number' ? ('number' as const)
-          : ('text' as const);
-        return {
-          name, label: n.data.label, dataType, widgetType, value: n.data.value,
-          isConstant: n.data.isConstant, inputName: n.data.inputName, fieldType: inputFieldType(n), toolField: n.data.toolField,
-          min: n.data.min, max: n.data.max, step: n.data.step,
-          options: n.data.options as string[] | undefined,
-        };
-      });
-      const cx = selectedNodes.reduce((s, n) => s + (n.position?.x ?? 0), 0) / selectedNodes.length;
-      const cy = selectedNodes.reduce((s, n) => s + (n.position?.y ?? 0), 0) / selectedNodes.length;
-      const removed = new Set(ids);
-      const formNode: FlowNode = {
-        id: formId, type: 'form', position: { x: cx, y: cy },
-        data: { label: 'Form', fields, bundle: { enabled: false, name: 'values' } },
-        selected: true,
-      };
-      const formEdges = state.edges
-        .filter((e) => !removed.has(e.target))
-        .map((e) => removed.has(e.source)
-          ? { ...e, source: formId, sourceHandle: fieldNameById.get(e.source) ?? e.sourceHandle }
-          : e);
-      const formCache = { ...state.nodeCache };
-      for (const id of removed) delete formCache[id];
-      formCache[formId] = { status: 'idle' };
-      set({
-        nodes: [...state.nodes.filter((n) => !removed.has(n.id)).map((n) => ({ ...n, selected: false })), formNode],
-        edges: formEdges,
-        selectedNodeId: formId,
-        nodeCache: formCache,
-      });
-      return formId;
-    }
 
     // Producing-port FlowType resolver, so boundary ports carry real types.
     const typeOf = (sourceId: string, handle: string | null | undefined): FlowType => {
@@ -757,7 +655,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         const key = handle && keys.includes(handle) ? handle : keys.length === 1 ? keys[0] : handle ?? '';
         if (key && contract.outputs[key]) return contract.outputs[key];
       }
-      if (node.type === 'input' || node.type === 'constant') {
+      if (isFieldNode(node)) return inputNodeType(node) ?? { kind: 'unknown' };
+      if (node.type === 'constant') {
         const dt = node.data.dataType;
         if (dt === 'number') return { kind: 'number' };
         if (dt === 'boolean') return { kind: 'boolean' };
@@ -813,41 +712,6 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const state = get();
     const node = state.nodes.find((n) => n.id === groupId);
     if (!node) return;
-
-    // A FORM node expands back into individual input nodes (the inverse of the
-    // all-inputs collapse); per-field edges rewire to each input's `output`.
-    if (node.type === 'form') {
-      const fields = (node.data.fields ?? []) as import('@flow/core').FormField[];
-      if (!state.isUndoRedoing) get().pushHistory();
-      const bx = node.position?.x ?? 0, by = node.position?.y ?? 0;
-      const inputIdByField = new Map<string, string>();
-      const newInputs: FlowNode[] = fields.map((f, i) => {
-        const inId = `${groupId}_in_${f.name}`;
-        inputIdByField.set(f.name, inId);
-        const widgetType = f.widgetType === 'toggle' ? 'boolean' : f.widgetType;
-        const dataType = f.dataType === 'enum' ? 'string' : f.dataType;
-        return {
-          id: inId, type: 'input', position: { x: bx, y: by + i * 80 },
-          data: { label: f.label || f.name, isConstant: f.isConstant, inputName: f.inputName, fieldType: f.fieldType, toolField: f.toolField, dataType, widgetType, value: f.value, min: f.min, max: f.max, step: f.step, options: f.options },
-          selected: false,
-        } as FlowNode;
-      });
-      const expandedEdges = state.edges
-        .map((e) => (e.source === groupId && e.sourceHandle && inputIdByField.has(e.sourceHandle))
-          ? { ...e, source: inputIdByField.get(e.sourceHandle)!, sourceHandle: 'output' }
-          : e)
-        .filter((e) => e.source !== groupId && e.target !== groupId);
-      const expandCache = { ...state.nodeCache };
-      delete expandCache[groupId];
-      for (const inId of inputIdByField.values()) expandCache[inId] = { status: 'idle' };
-      set({
-        nodes: [...state.nodes.filter((n) => n.id !== groupId), ...newInputs],
-        edges: expandedEdges,
-        selectedNodeId: null,
-        nodeCache: expandCache,
-      });
-      return;
-    }
 
     const group = node;
     if (group.type !== 'group') return;
@@ -1003,11 +867,12 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   // Flow operations
   loadFlow: (flow) => {
-    // Old saved flows may still use removed node types; rewrite them once here
-    // so the canvas only ever holds current nodes.
-    flow = migrateLegacyNodeTypes(flow);
+    // The current format only. Both checks throw before any state is touched,
+    // so a document in another format is refused whole, never half-loaded.
+    assertFlowFormat(flow);
+    for (const node of flow.nodes) if (isFieldNode(node)) fieldOf(node);
     const nodeTypes = new Map(flow.nodes.map(node => [node.id, node.type]));
-    const inputTypes = new Set(['input', 'file_input']);
+    const inputTypes = INPUT_NODE_TYPES;
     const newCache: Record<string, NodeExecutionCache> = {};
     for (const node of flow.nodes) {
       newCache[node.id] = { status: 'idle' };
@@ -1018,6 +883,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       flowName: flow.name,
       flowMetadata: flow.metadata ?? {},
       flowVersion: flow.version ?? '1.0.0',
+      flowInterface: flow.interface,
       nodes: flow.nodes.map((node: NodeData) => ({
         id: node.id,
         type: node.type,
@@ -1041,50 +907,29 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   exportFlow: () => {
     const state = get();
-    const toBase64 = (bytes: Uint8Array): string => {
-      let bin = '';
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-      }
-      return btoa(bin);
-    };
-    const sanitizeNodeData = (raw: Record<string, unknown>): Record<string, unknown> => {
-      const fileData = raw.fileData as Record<string, unknown> | undefined;
-      if (!fileData || typeof fileData !== 'object') return raw;
-      const d = fileData.data;
-      if (d instanceof Uint8Array || ArrayBuffer.isView(d) || d instanceof ArrayBuffer) {
-        const bytes =
-          d instanceof Uint8Array
-            ? d
-            : d instanceof ArrayBuffer
-              ? new Uint8Array(d)
-              : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-        const { data: _drop, ...restFile } = fileData;
-        return {
-          ...raw,
-          fileData: { ...restFile, base64: typeof fileData.base64 === 'string' ? fileData.base64 : toBase64(bytes) },
-        };
-      }
-      return raw;
-    };
+    const nodes = state.nodes.map((node) => ({
+      id: node.id,
+      type: node.type as NodeData['type'],
+      position: node.position,
+      data: node.data as NodeData['data'],
+    }));
+    const edges = state.edges.map((edge) => ({
+      id: edge.id,
+      source: edge.source,
+      target: edge.target,
+      sourceHandle: edge.sourceHandle ?? undefined,
+      targetHandle: edge.targetHandle ?? undefined,
+    }));
     return {
+      format: FLOW_FORMAT,
       id: state.flowId || uuid(),
       name: state.flowName,
       version: state.flowVersion,
       metadata: state.flowMetadata,
-      nodes: state.nodes.map((node) => ({
-        id: node.id,
-        type: node.type as NodeData['type'],
-        position: node.position,
-        data: sanitizeNodeData(node.data as Record<string, unknown>),
-      })),
-      edges: state.edges.map((edge) => ({
-        id: edge.id,
-        source: edge.source,
-        target: edge.target,
-        sourceHandle: edge.sourceHandle ?? undefined,
-        targetHandle: edge.targetHandle ?? undefined,
-      })),
+      nodes,
+      edges,
+      // Written consistent with the nodes; a flow that never had an interface stays without one.
+      ...(state.flowInterface ? { interface: normalizeInterface({ nodes, edges, interface: state.flowInterface }) } : {}),
       createdAt: Date.now(),
     };
   },
@@ -1095,6 +940,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       flowName: 'Untitled Tool',
   flowMetadata: {},
   flowVersion: '1.0.0',
+      flowInterface: undefined,
       nodes: [],
       edges: [],
       nodeCache: {},
@@ -1110,7 +956,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   getExposedInputs: () => {
     const state = get();
     return state.nodes.filter(
-      node => node.type?.includes('input') && !node.data.isConstant
+      node => isFieldNode(node) && !node.data.isConstant
     );
   },
   
@@ -1213,90 +1059,4 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     // Can redo if we're in history (not at present)
     return state.historyIndex !== -1 && state.historyIndex < state.history.length - 1;
   },
-  
-  // Subflow operations
-  savedSubflows: [],
-  
-  saveAsSubflow: (name: string, category: string = 'Custom') => {
-    const state = get();
-    const flow = state.exportFlow();
-    
-    // Validate and extract configuration
-    const extracted = extractSubflowConfig(flow);
-    if (!extracted.valid || !extracted.config) {
-      console.error('Cannot save as subflow:', extracted.error);
-      return null;
-    }
-    
-    const subflow: SavedSubflow = {
-      id: uuid(),
-      name,
-      category,
-      version: '1.0.0',
-      flowDefinition: flow,
-      config: {
-        ...extracted.config,
-        nodeName: name,
-        category,
-      },
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    };
-    
-    // Save to localStorage
-    const savedSubflows = [...state.savedSubflows, subflow];
-    localStorage.setItem('polymerase_subflows', JSON.stringify(savedSubflows));
-    
-    set({ savedSubflows });
-    return subflow;
-  },
-  
-  loadSubflows: () => {
-    try {
-      const stored = localStorage.getItem('polymerase_subflows');
-      if (stored) {
-        const subflows = JSON.parse(stored) as SavedSubflow[];
-        set({ savedSubflows: subflows });
-      }
-    } catch (e) {
-      console.error('Failed to load subflows:', e);
-    }
-  },
-  
-  deleteSubflow: (id: string) => {
-    const state = get();
-    const savedSubflows = state.savedSubflows.filter(s => s.id !== id);
-    localStorage.setItem('polymerase_subflows', JSON.stringify(savedSubflows));
-    set({ savedSubflows });
-  },
-  
-  addSubflowNode: (subflow: SavedSubflow, position: { x: number; y: number }) => {
-    const state = get();
-    const newNode: FlowNode = {
-      id: `subflow-${uuid().slice(0, 8)}`,
-      type: 'subflow',
-      position,
-      data: {
-        label: subflow.name,
-        flowId: subflow.id,
-        subflowConfig: subflow.config,
-        flowDefinition: subflow.flowDefinition,
-      },
-    };
-    
-    set({
-      nodes: [...state.nodes, newNode],
-      nodeCache: {
-        ...state.nodeCache,
-        [newNode.id]: { status: 'idle' },
-      },
-    });
-  },
 }));
-
-// Initialize subflows on store creation
-if (typeof window !== 'undefined') {
-  setTimeout(() => {
-    useFlowStore.getState().loadSubflows();
-  }, 0);
-}

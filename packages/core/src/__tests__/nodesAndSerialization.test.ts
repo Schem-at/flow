@@ -1,10 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   compileFlow,
-  migrateFlowToV2,
-  migrateLegacyNodeTypes,
-  LEGACY_NODE_TYPES,
-  lowerSubflowNodes,
   exportSchematicBytes,
   decodeSchematicBytes,
   encodeGridBytes,
@@ -129,58 +125,7 @@ describe('Unified Wire Serialization & .flow ZIP Bundles', () => {
   });
 });
 
-describe('Flow v2 Schema Migrator & New Control-Flow / Export Nodes', () => {
-  it('migrates all legacy node types to v2 idempotently and lowers subflow -> group', async () => {
-    const legacy = {
-      nodes: [
-        { id: 'in_num', type: 'number_input', data: { label: 'x', value: 7 } },
-        { id: 'in_txt', type: 'text_input', data: { label: 'name', value: 'hi' } },
-        { id: 'in_bool', type: 'boolean_input', data: { label: 'flag', value: true } },
-        {
-          id: 'sub1',
-          type: 'subflow',
-          data: {
-            label: 'Triple',
-            flowDefinition: {
-              nodes: [
-                { id: 'si', type: 'number_input', data: { label: 'val', value: 1 } },
-                { id: 'sc', type: 'code', data: { label: 'Mul3', code: 'const val = input.number("val", 1); return val * 3;' } },
-                { id: 'so', type: 'output', data: { label: 'out' } },
-              ],
-              edges: [
-                { source: 'si', sourceHandle: 'output', target: 'sc', targetHandle: 'val' },
-                { source: 'sc', sourceHandle: 'output', target: 'so', targetHandle: 'input' },
-              ],
-            },
-          },
-        },
-        { id: 'v1', type: 'schematic_viewer', data: { label: 'View' } },
-        { id: 'o1', type: 'schematic_output', data: { label: 'result' } },
-      ],
-      edges: [
-        { source: 'in_num', sourceHandle: 'output', target: 'sub1', targetHandle: 'val' },
-        { source: 'sub1', sourceHandle: 'out', target: 'o1', targetHandle: 'input' },
-      ],
-    };
-
-    const migrated = migrateFlowToV2(legacy);
-    expect((migrated as any).metadata.schemaVersion).toBe(2);
-    expect(migrated.nodes.find((n) => n.id === 'in_num')?.type).toBe('input');
-    expect(migrated.nodes.find((n) => n.id === 'in_txt')?.type).toBe('input');
-    expect(migrated.nodes.find((n) => n.id === 'in_bool')?.type).toBe('input');
-    expect(migrated.nodes.find((n) => n.id === 'sub1')?.type).toBe('group');
-    expect(migrated.nodes.find((n) => n.id === 'v1')?.type).toBe('preview');
-    expect(migrated.nodes.find((n) => n.id === 'o1')?.type).toBe('output');
-    // Idempotent
-    expect(migrateFlowToV2(migrated)).toEqual(migrated);
-
-    // Lowered subflow compiles & executes natively through compileFlow!
-    const compiled = compileFlow(lowerSubflowNodes(legacy), { trace: true });
-    const res = await new SynthaseService().executeScript(compiled.source, { x: 7 });
-    expect(res.success).toBe(true);
-    expect((res.result as any).__outputs.result).toBe(21);
-  });
-
+describe('Control-Flow / Export Nodes', () => {
   it('executes branch lazily (untaken branch NEVER runs)', async () => {
     clearNodeMemoCache();
     const ran: string[] = [];
@@ -193,8 +138,8 @@ describe('Flow v2 Schema Migrator & New Control-Flow / Export Nodes', () => {
 
     const flow = {
       nodes: [
-        { id: 'cond', type: 'input', data: { label: 'useHeavy', dataType: 'boolean', value: false } },
-        { id: 'n', type: 'input', data: { label: 'n', dataType: 'number', value: 5 } },
+        { id: 'cond', type: 'input', data: { field: { name: 'useHeavy', type: { kind: 'boolean', default: false } } } },
+        { id: 'n', type: 'input', data: { field: { name: 'n', type: { kind: 'number', default: 5 } } } },
         {
           id: 'br',
           type: 'branch',
@@ -275,7 +220,7 @@ describe('Flow v2 Schema Migrator & New Control-Flow / Export Nodes', () => {
 
     const flow = {
       nodes: [
-        { id: 'steps', type: 'input', data: { label: 'steps', dataType: 'number', value: 4 } },
+        { id: 'steps', type: 'input', data: { field: { name: 'steps', type: { kind: 'number', default: 4 } } } },
         {
           id: 'seed',
           type: 'script',
@@ -376,79 +321,3 @@ describe('Flow v2 Schema Migrator & New Control-Flow / Export Nodes', () => {
   });
 });
 
-describe('migrateLegacyNodeTypes', () => {
-  const legacy = () => ({
-    nodes: [
-      { id: 'a', type: 'number_input', data: { label: 'n', value: 1 } },
-      { id: 'b', type: 'text_input', data: {} },
-      { id: 'c', type: 'boolean_input', data: {} },
-      { id: 'd', type: 'select_input', data: {} },
-      { id: 'e', type: 'static_input', data: {} },
-      { id: 'f', type: 'schematic_input', data: {} },
-      { id: 'g', type: 'file_output', data: {} },
-      { id: 'h', type: 'schematic_output', data: {} },
-      { id: 'i', type: 'schematic_viewer', data: {} },
-      { id: 'code', type: 'code', data: {} },
-    ],
-    edges: [
-      { source: 'f', target: 'i' },
-      { source: 'i', target: 'h' },
-      { source: 'code', sourceHandle: 'result', target: 'g', targetHandle: 'file' },
-    ],
-  });
-
-  it('rewrites every removed node type and re-points its edges', () => {
-    const out = migrateLegacyNodeTypes(legacy());
-    expect(Object.fromEntries(out.nodes.map((n) => [n.id, n.type]))).toEqual({
-      a: 'input', b: 'input', c: 'input', d: 'input', e: 'input', f: 'input',
-      g: 'output', h: 'output', i: 'preview', code: 'code',
-    });
-    expect(out.nodes.some((n) => LEGACY_NODE_TYPES.has(n.type))).toBe(false);
-    expect(out.nodes.find((n) => n.id === 'a')?.data).toMatchObject({ label: 'n', value: 1, dataType: 'number' });
-    expect(out.nodes.find((n) => n.id === 'f')?.data).toMatchObject({ dataType: 'file' });
-    expect(out.nodes.find((n) => n.id === 'h')?.data).toMatchObject({ dataType: 'schematic' });
-    expect(out.edges).toEqual([
-      { source: 'f', target: 'i', sourceHandle: 'output', targetHandle: 'input' },
-      { source: 'i', target: 'h', sourceHandle: 'output', targetHandle: 'input' },
-      { source: 'code', sourceHandle: 'result', target: 'g', targetHandle: 'input' },
-    ]);
-  });
-
-  it('is idempotent and leaves a current flow untouched', () => {
-    const once = migrateLegacyNodeTypes(legacy());
-    expect(migrateLegacyNodeTypes(once)).toBe(once);
-    const current = { nodes: [{ id: 'x', type: 'input', data: {} }], edges: [] };
-    expect(migrateLegacyNodeTypes(current)).toBe(current);
-  });
-
-  it('migrates nodes nested inside subgraphs', () => {
-    const flow = {
-      nodes: [
-        {
-          id: 'grp',
-          type: 'group',
-          data: { subgraph: { nodes: [{ id: 'inner', type: 'number_input', data: {} }], edges: [] } },
-        },
-      ],
-      edges: [],
-    };
-    const out = migrateLegacyNodeTypes(flow);
-    expect((out.nodes[0].data as any).subgraph.nodes[0].type).toBe('input');
-  });
-
-  it('lets compileFlow accept a flow that still uses removed node types', () => {
-    const compiled = compileFlow({
-      nodes: [
-        { id: 'h', type: 'number_input', data: { label: 'height', value: 4 } },
-        { id: 's', type: 'code', data: { label: 'Double', code: 'const height = input.number("height", 1); return height * 2;' } },
-        { id: 'o', type: 'schematic_output', data: { label: 'result' } },
-      ],
-      edges: [
-        { source: 'h', target: 's', targetHandle: 'height' },
-        { source: 's', target: 'o' },
-      ],
-    });
-    expect(compiled.inputs).toHaveProperty('height', 4);
-    expect(compiled.outputs).toContain('result');
-  });
-});

@@ -1,6 +1,6 @@
 import { compileFlow, type FlowLike } from '../compile/flow-compiler.js';
 import { WorkerClient } from '../worker/WorkerClient.js';
-import { validateToolInputs } from './validate.js';
+import { validateInputs } from './validate.js';
 
 export interface ToolOutput { base64: string; format: string; metadata: Record<string, unknown> }
 
@@ -30,7 +30,7 @@ export class FlowToolClient {
       await client.waitForReady();
       const values = { ...input, ...Object.fromEntries(Object.entries(files).map(([name, data]) => [name, { data: new Uint8Array(data) }])) };
       const compiled = compileFlow(this.graph);
-      const response = await client.executeScript(compiled.source, validateToolInputs(this.graph, values), {
+      const response = await client.executeScript(compiled.source, validateInputs(this.graph, values), {
         returnHandles: true, timeout: Math.min(300, this.graph.metadata?.tool?.timeout ?? 60) * 1000,
       });
       if (generation !== this.generation) throw new Error('superseded');

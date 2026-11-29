@@ -275,17 +275,17 @@ export function contextPrefillMap(ctx: EmbedContext): Record<string, unknown> {
  * return a NEW map with any input whose name matches a context prefill key
  * overridden by the context value. Inputs with no matching key are untouched.
  *
- * `inputNames` may be passed to restrict which keys are considered valid inputs
+ * `fieldNames` may be passed to restrict which keys are considered valid inputs
  * (so we never invent inputs that don't exist on the flow); when omitted, every
  * key already present in `current` is eligible.
  */
 export function prefillInputsFromContext(
   current: Record<string, unknown>,
   ctx: EmbedContext,
-  inputNames?: string[],
+  fieldNames?: string[],
 ): Record<string, unknown> {
   const prefill = contextPrefillMap(ctx);
-  const names = inputNames ?? Object.keys(current);
+  const names = fieldNames ?? Object.keys(current);
   const nameSet = new Set(names);
   const next = { ...current };
   for (const [key, value] of Object.entries(prefill)) {

@@ -17,10 +17,7 @@ function makeFlow(nodes: NodeData[]): FlowData {
   };
 }
 
-// `type` is a plain string so these tests can also feed in the removed legacy
-// node types (number_input, schematic_output, …) that stored flows may still
-// contain; the extractors migrate them before reading.
-function makeNode(overrides: Partial<Omit<NodeData, 'type'>> & { id: string; type: string }): NodeData {
+function makeNode(overrides: Partial<NodeData> & Pick<NodeData, 'id' | 'type'>): NodeData {
   return {
     position: { x: 0, y: 0 },
     data: {},
@@ -32,245 +29,64 @@ function makeNode(overrides: Partial<Omit<NodeData, 'type'>> & { id: string; typ
 // extractFlowInputs
 // ---------------------------------------------------------------------------
 
+const field = (id: string, def: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+  makeNode({ id, type: 'input', data: { field: def, ...extra } });
+
 describe('extractFlowInputs', () => {
-  it('extracts a number_input node', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'n1',
-        type: 'number_input',
-        data: { label: 'Count', value: 5, config: { min: 0, max: 100, step: 1, description: 'How many' } },
-      }),
+  it('extracts a number field with its range, default and description', () => {
+    const inputs = extractFlowInputs(makeFlow([
+      field('n1', { name: 'width', description: 'Width in blocks', type: { kind: 'number', min: 1, max: 64, step: 1, default: 10 } }),
+    ]));
+    expect(inputs).toEqual([
+      { name: 'width', type: 'number', required: false, default: 10, description: 'Width in blocks', min: 1, max: 64, step: 1, nodeId: 'n1' },
     ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatchObject({
-      name: 'Count',
-      type: 'number',
-      default: 5,
-      min: 0,
-      max: 100,
-      step: 1,
-      description: 'How many',
-      nodeId: 'n1',
-    });
   });
 
-  it('extracts a text_input node', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 't1',
-        type: 'text_input',
-        data: { label: 'Name', value: 'hello', config: {} },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatchObject({
-      name: 'Name',
-      type: 'string',
-      default: 'hello',
-      nodeId: 't1',
-    });
+  it('reports whole-number fields as integer', () => {
+    const [input] = extractFlowInputs(makeFlow([field('n1', { name: 'count', type: { kind: 'number', integer: true, default: 3 } })]));
+    expect(input).toMatchObject({ name: 'count', type: 'integer', default: 3 });
   });
 
-  it('extracts a boolean_input node with default false', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'b1',
-        type: 'boolean_input',
-        data: { label: 'Enabled', config: {} },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatchObject({
-      name: 'Enabled',
-      type: 'boolean',
-      required: false,
-      default: false,
-      nodeId: 'b1',
-    });
+  it('extracts text, boolean and choice fields', () => {
+    const inputs = extractFlowInputs(makeFlow([
+      field('t', { name: 'title', type: { kind: 'string', default: 'hi' } }),
+      field('b', { name: 'hollow', type: { kind: 'boolean', default: false } }),
+      field('c', { name: 'mode', type: { kind: 'enum', options: ['solid', 'frame'], default: 'solid' } }),
+    ]));
+    expect(inputs.map((i) => [i.name, i.type, i.default])).toEqual([['title', 'string', 'hi'], ['hollow', 'boolean', false], ['mode', 'string', 'solid']]);
+    expect(inputs[2]!.options).toEqual(['solid', 'frame']);
   });
 
-  it('extracts a select_input node with options', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 's1',
-        type: 'select_input',
-        data: { label: 'Mode', value: 'fast', config: { options: ['fast', 'slow'] } },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatchObject({
-      name: 'Mode',
-      type: 'string',
-      default: 'fast',
-      options: ['fast', 'slow'],
-      nodeId: 's1',
-    });
+  it('treats a file field with no bundled default as a required upload', () => {
+    const [input] = extractFlowInputs(makeFlow([makeNode({ id: 'f', type: 'file_input', data: { field: { name: 'image', type: { kind: 'file', accept: ['.png'] } } } })]));
+    expect(input).toEqual({ name: 'image', type: 'file', required: true, description: 'Base64 encoded file data', nodeId: 'f' });
   });
 
-  it('extracts a generic input node, inferring type from config.dataType', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'g1',
-        type: 'input',
-        data: { label: 'Generic', config: { dataType: 'number' } },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatchObject({
-      name: 'Generic',
-      type: 'number',
-      nodeId: 'g1',
-    });
+  it('honours field.required', () => {
+    const [input] = extractFlowInputs(makeFlow([field('n', { name: 'seed', required: true, type: { kind: 'number', default: 1 } })]));
+    expect(input!.required).toBe(true);
   });
 
-  it('infers type "any" for a generic input with no hints', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'g2',
-        type: 'input',
-        data: { config: {} },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]!.type).toBe('any');
-    // label falls back to node id
-    expect(inputs[0]!.name).toBe('g2');
+  it('skips constant inputs', () => {
+    const inputs = extractFlowInputs(makeFlow([
+      field('a', { name: 'a', type: { kind: 'number', default: 1 } }, { isConstant: true, value: 9 }),
+      field('b', { name: 'b', type: { kind: 'number', default: 2 } }),
+    ]));
+    expect(inputs.map((i) => i.name)).toEqual(['b']);
   });
 
-  it('extracts file_input as string type', () => {
+  it('lists inputs in interface order', () => {
     const flow = makeFlow([
-      makeNode({
-        id: 'f1',
-        type: 'file_input',
-        data: { label: 'Upload', config: {} },
-      }),
+      field('a', { name: 'a', type: { kind: 'number' } }),
+      field('b', { name: 'b', type: { kind: 'number' } }),
+      field('c', { name: 'c', type: { kind: 'number' } }),
     ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatchObject({
-      name: 'Upload',
-      type: 'string',
-      required: true,
-      nodeId: 'f1',
-    });
+    flow.interface = { version: 1, inputs: [{ field: 'c' }, { section: { id: 's', label: 'S', items: [{ field: 'a' }] } }], outputs: [] };
+    expect(extractFlowInputs(flow).map((i) => i.name)).toEqual(['c', 'a', 'b']);
   });
 
-  it('extracts schematic_input as string type', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'si1',
-        type: 'schematic_input',
-        data: { label: 'Schematic', config: {} },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]).toMatchObject({
-      name: 'Schematic',
-      type: 'string',
-      required: true,
-      nodeId: 'si1',
-    });
-  });
-
-  it('skips nodes with isConstant flag', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'c1',
-        type: 'number_input',
-        data: { label: 'Hidden', value: 42, config: { isConstant: true } },
-      }),
-      makeNode({
-        id: 'c2',
-        type: 'text_input',
-        data: { label: 'Visible', value: 'hi', config: {} },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]!.name).toBe('Visible');
-  });
-
-  it('skips non-input node types', () => {
-    const flow = makeFlow([
-      makeNode({ id: 'code1', type: 'code', data: { label: 'Script', config: {} } }),
-      makeNode({ id: 'v1', type: 'viewer', data: { label: 'Preview', config: {} } }),
-      makeNode({ id: 'o1', type: 'output', data: { label: 'Result', config: {} } }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(0);
-  });
-
-  it('uses node id as name when label is missing', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'node-abc',
-        type: 'text_input',
-        data: { config: {} },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs[0]!.name).toBe('node-abc');
-  });
-
-  it('extracts multiple inputs in order', () => {
-    const flow = makeFlow([
-      makeNode({ id: 'a', type: 'number_input', data: { label: 'A', value: 1, config: {} } }),
-      makeNode({ id: 'b', type: 'text_input', data: { label: 'B', value: 'x', config: {} } }),
-      makeNode({ id: 'c', type: 'boolean_input', data: { label: 'C', config: {} } }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs).toHaveLength(3);
-    expect(inputs.map((i) => i.name)).toEqual(['A', 'B', 'C']);
-  });
-
-  it('marks number_input as required when no default property in config', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'r1',
-        type: 'number_input',
-        data: { label: 'Required', config: {} },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs[0]!.required).toBe(true);
-  });
-
-  it('marks number_input as not required when config has default', () => {
-    const flow = makeFlow([
-      makeNode({
-        id: 'r2',
-        type: 'number_input',
-        data: { label: 'Optional', value: 10, config: { default: 10 } },
-      }),
-    ]);
-
-    const inputs = extractFlowInputs(flow);
-    expect(inputs[0]!.required).toBe(false);
-  });
-
-  it('returns empty array for a flow with no nodes', () => {
-    const flow = makeFlow([]);
-    expect(extractFlowInputs(flow)).toEqual([]);
+  it('refuses an input node that has no field definition', () => {
+    expect(() => extractFlowInputs(makeFlow([makeNode({ id: 'old', type: 'input', data: { label: 'x', value: 1 } })]))).toThrow('has no field definition');
   });
 });
 
@@ -279,12 +95,12 @@ describe('extractFlowInputs', () => {
 // ---------------------------------------------------------------------------
 
 describe('extractFlowOutputs', () => {
-  it('extracts a schematic_output node', () => {
+  it('extracts an output node declared as a schematic', () => {
     const flow = makeFlow([
       makeNode({
         id: 'so1',
-        type: 'schematic_output',
-        data: { label: 'Result Schematic', config: {} },
+        type: 'output',
+        data: { label: 'Result Schematic', dataType: 'schematic', config: {} },
       }),
     ]);
 
@@ -297,12 +113,12 @@ describe('extractFlowOutputs', () => {
     });
   });
 
-  it('extracts a file_output node', () => {
+  it('extracts an output node declared as a file', () => {
     const flow = makeFlow([
       makeNode({
         id: 'fo1',
-        type: 'file_output',
-        data: { label: 'Export File', config: {} },
+        type: 'output',
+        data: { label: 'Export File', dataType: 'file', config: {} },
       }),
     ]);
 
@@ -403,8 +219,8 @@ describe('extractFlowOutputs', () => {
   it('extracts multiple output nodes', () => {
     const flow = makeFlow([
       makeNode({ id: 'o1', type: 'output', data: { label: 'A', config: {} } }),
-      makeNode({ id: 'o2', type: 'schematic_output', data: { label: 'B', config: {} } }),
-      makeNode({ id: 'o3', type: 'file_output', data: { label: 'C', config: {} } }),
+      makeNode({ id: 'o2', type: 'output', data: { label: 'B', config: {} } }),
+      makeNode({ id: 'o3', type: 'output', data: { label: 'C', config: {} } }),
     ]);
 
     const outputs = extractFlowOutputs(flow);

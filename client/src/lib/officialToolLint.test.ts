@@ -5,8 +5,8 @@ import { createNodeBlockTypechecker } from './block/typecheck';
 // The publish gate, with the editor's own TypeScript view: every official tool
 // graph must type-check cleanly (no errors, no untyped helpers).
 const graphs = {
-  ...import.meta.glob('../../../tools/*.json', { eager: true, import: 'default' }),
-  ...import.meta.glob('../../../tools/internal/*.json', { eager: true, import: 'default' }),
+  ...import.meta.glob('../../../flows/*.json', { eager: true, import: 'default' }),
+  ...import.meta.glob('../../../flows/internal/*.json', { eager: true, import: 'default' }),
 };
 const typecheck = createNodeBlockTypechecker();
 

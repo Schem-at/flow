@@ -67,7 +67,7 @@ flowsRouter.get('/:id', async (c) => {
 flowsRouter.post('/', async (c) => {
   try {
     const body = await c.req.json();
-    const { name, version = '1.0.0', nodes = [], edges = [], metadata } = body;
+    const { name, version = '1.0.0', nodes = [], edges = [], metadata, format, interface: flowInterface } = body;
 
     if (!name) {
       return c.json({ success: false, error: 'Name is required' }, 400);
@@ -84,6 +84,9 @@ flowsRouter.post('/', async (c) => {
       edges,
       createdAt: now.getTime(),
       metadata,
+      // The document format and the flow's interface are part of the flow.
+      ...(format !== undefined ? { format } : {}),
+      ...(flowInterface !== undefined ? { interface: flowInterface } : {}),
     };
 
     const newFlow: NewFlow = {
@@ -114,7 +117,7 @@ flowsRouter.put('/:id', async (c) => {
   try {
     const id = c.req.param('id');
     const body = await c.req.json();
-    const { name, version, nodes, edges, metadata } = body;
+    const { name, version, nodes, edges, metadata, format, interface: flowInterface } = body;
 
     const existing = await db.select().from(flows).where(eq(flows.id, id)).get();
     if (!existing) {
@@ -132,6 +135,8 @@ flowsRouter.put('/:id', async (c) => {
       edges: edges ?? existingData.edges,
       updatedAt: now.getTime(),
       metadata: metadata ?? existingData.metadata,
+      ...(format !== undefined ? { format } : {}),
+      ...(flowInterface !== undefined ? { interface: flowInterface } : {}),
     };
 
     await db.update(flows)

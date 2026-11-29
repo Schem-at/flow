@@ -54,7 +54,7 @@ export interface NodeData {
       pinned?: boolean;
     };
     config?: Record<string, unknown>; // Node-specific config
-    [key: string]: unknown;  // Node-type-specific extras (widgets, files, subflows)
+    [key: string]: unknown;  // Node-type-specific extras (widgets, files)
   };
 }
 
@@ -81,6 +81,10 @@ export interface FlowData {
   createdAt: number;
   updatedAt?: number;
   metadata?: FlowMetadata;
+  /** Document format; the editor and runtime read format 3 only. */
+  format?: number;
+  /** Sections and order of the flow's inputs and outputs. */
+  interface?: import('../interface/interface.js').FlowInterface;
 }
 
 export interface FlowMetadata {
@@ -88,47 +92,6 @@ export interface FlowMetadata {
   description?: string;
   author?: string;
   tags?: string[];
-  // Subflow metadata - when this flow is used as a node
-  isSubflow?: boolean;
-  subflowConfig?: SubflowConfig;
-}
-
-/**
- * Configuration for a flow that can be used as a subflow node
- */
-export interface SubflowConfig {
-  /** Display name when used as a node */
-  nodeName: string;
-  /** Category for grouping in toolbar */
-  category?: string;
-  /** Color theme for the node */
-  color?: string;
-  /** Icon name (from lucide-react) */
-  icon?: string;
-  /** Version of the subflow definition */
-  version?: string;
-  /** Input port definitions (derived from input nodes in the flow) */
-  inputs: SubflowPort[];
-  /** Output port definitions (derived from output nodes in the flow) */
-  outputs: SubflowPort[];
-}
-
-/**
- * Definition of an input/output port for a subflow
- */
-export interface SubflowPort {
-  /** Port identifier (used as handle ID) */
-  id: string;
-  /** Display name */
-  name: string;
-  /** Expected data type */
-  type: string;
-  /** Description for tooltip */
-  description?: string;
-  /** Default value (for inputs) */
-  defaultValue?: unknown;
-  /** Whether this port is required (for inputs) */
-  required?: boolean;
 }
 
 // ============================================================================
@@ -139,11 +102,10 @@ export type NodeType =
   | 'code'              // Script execution
   | 'script'            // Canonical alias for code
   | 'file_input'        // Load any supported file type
-  | 'output'            // Generic output (subflow return value)
+  | 'output'            // A named output of the flow
   | 'export'            // Explicit format converter + multi-file .zip archive
   | 'viewer'            // Preview any data type
   | 'preview'           // Unified compact/expanded live preview node
-  | 'subflow'           // Embedded flow (auto-lowered to group at compile)
   // Primitive inputs
   | 'input'             // Generic input (with dataType)
   | 'asset'             // Bundled binary asset (base64 in node data)
@@ -156,8 +118,7 @@ export type NodeType =
   // Semantic object meta-nodes
   | 'bundle'            // Packs named inputs into one object
   | 'unbundle'          // Splits an object into named outputs
-  | 'form'              // Dense multi-field input form (expands to input + bundle)
-  // Group / subflow meta-node (collapses a selection into a nested subgraph)
+  // Group meta-node (collapses a selection into a nested subgraph)
   | 'group'             // Embedded subgraph with a derived boundary contract
   // Control-flow meta-nodes
   | 'switch'            // Selects one of N inputs by a numeric selector index
@@ -604,7 +565,7 @@ export const IODefinitionSchema = z.object({
 export const NodeDataSchema = z.object({
   id: z.string(),
   type: z.enum([
-    'code', 'script', 'file_input', 'output', 'export', 'viewer', 'preview', 'subflow', 'input', 'asset', 'comment', 'frame', 'reroute', 'constant', 'inspect', 'bundle', 'unbundle', 'form', 'group', 'switch', 'branch', 'map', 'repeat',
+    'code', 'script', 'file_input', 'output', 'export', 'viewer', 'preview', 'input', 'asset', 'comment', 'frame', 'reroute', 'constant', 'inspect', 'bundle', 'unbundle', 'group', 'switch', 'branch', 'map', 'repeat',
   ]),
   position: PositionSchema,
   data: z.object({
@@ -652,131 +613,6 @@ export function isInputNode(node: NodeData): boolean {
 
 export function isFileNode(node: NodeData): boolean {
   return node.type === 'file_input';
-}
-
-export function isSubflowNode(node: NodeData): boolean {
-  return node.type === 'subflow';
-}
-
-// ============================================================================
-// Subflow Types
-// ============================================================================
-
-/**
- * Data stored in a subflow node
- */
-export interface SubflowNodeData {
-  /** Display label */
-  label?: string;
-  /** Reference to the source flow ID */
-  flowId: string;
-  /** Cached subflow configuration (from the source flow's metadata) */
-  config: SubflowConfig;
-  /** The complete flow definition (embedded for execution) */
-  flowDefinition?: FlowData;
-  /** Whether the subflow is expanded (shows internal flow) */
-  expanded?: boolean;
-}
-
-/**
- * Result of extracting subflow configuration from a flow
- */
-export interface ExtractedSubflowConfig {
-  /** Whether extraction was successful */
-  valid: boolean;
-  /** Error message if not valid */
-  error?: string;
-  /** The extracted configuration */
-  config?: SubflowConfig;
-  /** Input nodes found in the flow */
-  inputNodes?: NodeData[];
-  /** Output/viewer nodes found in the flow */
-  outputNodes?: NodeData[];
-}
-
-/**
- * Extract subflow configuration from a flow definition
- * Analyzes input and output nodes to determine the interface
- */
-export function extractSubflowConfig(flow: FlowData): ExtractedSubflowConfig {
-  const inputNodes = flow.nodes.filter(n => 
-    n.type === 'input' || n.type === 'file_input'
-  );
-  
-  // Look for output nodes or viewer nodes with passthrough
-  const outputNodes = flow.nodes.filter(n => {
-    if (n.type === 'output') return true;
-    if (n.type === 'viewer') {
-      // Check multiple possible locations for passthrough flag
-      const nodeData = n.data as any;
-      return nodeData?.passthrough === true || 
-             nodeData?.config?.passthrough === true;
-    }
-    return false;
-  });
-  
-  if (inputNodes.length === 0) {
-    return {
-      valid: false,
-      error: 'Flow must have at least one input node to be used as a subflow'
-    };
-  }
-  
-  if (outputNodes.length === 0) {
-    return {
-      valid: false,
-      error: 'Flow must have at least one output node (viewer with passthrough or file output) to be used as a subflow'
-    };
-  }
-  
-  // Build input ports
-  const inputs: SubflowPort[] = inputNodes.map(node => ({
-    id: node.id,
-    name: node.data.label || node.id,
-    type: inferPortType(node),
-    description: node.data.config?.description as string | undefined,
-    defaultValue: node.data.value,
-    required: !(node.data.config?.optional === true)
-  }));
-  
-  // Build output ports
-  const outputs: SubflowPort[] = outputNodes.map(node => ({
-    id: node.id,
-    name: node.data.label || node.id,
-    type: inferPortType(node),
-    description: node.data.config?.description as string | undefined
-  }));
-  
-  return {
-    valid: true,
-    config: {
-      nodeName: flow.name,
-      category: flow.metadata?.tags?.[0] || 'Custom',
-      version: flow.version,
-      inputs,
-      outputs
-    },
-    inputNodes,
-    outputNodes
-  };
-}
-
-/**
- * Infer the data type for a port based on node configuration
- */
-function inferPortType(node: NodeData): string {
-  const nodeData = node.data as any;
-  
-  // Check for explicit dataType first
-  if (nodeData?.dataType) return nodeData.dataType;
-  if (nodeData?.config?.dataType) return nodeData.config.dataType;
-  
-  switch (node.type) {
-    case 'file_input': return 'file';
-    case 'input': return (nodeData?.config?.dataType as string) || (nodeData?.dataType as string) || 'any';
-    case 'viewer': return 'any';
-    default: return 'any';
-  }
 }
 
 // ============================================================================

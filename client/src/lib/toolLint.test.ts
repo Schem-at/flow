@@ -3,7 +3,7 @@ import { lintToolForPublish, hasLintErrors } from './toolLint';
 
 const graph = (code: string, tool: Record<string, unknown> = { timeout: 60, runtime: 'any' }) => ({
   nodes: [
-    { id: 'size', type: 'input', data: { label: 'size', inputName: 'size', dataType: 'number', value: 4, toolField: { label: 'Size', help: 'Edge length in blocks.' } } },
+    { id: 'size', type: 'input', data: { field: { name: 'size', label: 'Size', description: 'Edge length in blocks.', type: { kind: 'number', default: 4 } } } },
     { id: 'build', type: 'code', data: { label: 'Build', code, contract: { inputs: { size: { kind: 'number' } }, outputs: { schematic: { kind: 'schematic' } } } } },
     { id: 'out', type: 'output', data: { label: 'schematic', dataType: 'schematic' } },
   ],

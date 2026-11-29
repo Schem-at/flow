@@ -1,8 +1,8 @@
-import showcaseNew from '../../../tools/island-cabin-builder.json';
-import showcase0 from '../../../tools/sdf-playground.json';
-import showcase1 from '../../../tools/build-animation.json';
-import showcase2 from '../../../tools/building-footprints.json';
-import showcase3 from '../../../tools/circuit-lab.json';
+import showcaseNew from '../../../flows/island-cabin-builder.json';
+import showcase0 from '../../../flows/sdf-playground.json';
+import showcase1 from '../../../flows/build-animation.json';
+import showcase2 from '../../../flows/building-footprints.json';
+import showcase3 from '../../../flows/circuit-lab.json';
 /**
  * Built-in example FLOWS for the node editor — complete node/edge graphs that
  * exercise multi-step execution. The Julia flow chains two v2 blocks: one
@@ -11,7 +11,7 @@ import showcase3 from '../../../tools/circuit-lab.json';
  * node (so the same flow works through POST /api/execute and the FlowRunner).
  */
 
-import type { FlowData, BlockContract } from '@flow/core';
+import { FLOW_FORMAT, type FlowData, type FlowField, type BlockContract } from '@flow/core';
 import { EXAMPLE_BLOCKS, EXAMPLE_BLOCK_CONTRACTS } from './block/examples';
 import { contractToIO } from './block/io-compat';
 
@@ -62,6 +62,7 @@ const STITCH_CONTRACT: BlockContract = {
 };
 
 export const JULIA_STITCH_FLOW: FlowData = {
+  format: FLOW_FORMAT,
   id: 'example-julia-stitch',
   name: 'Julia Set Mosaic',
   version: '1.0.0',
@@ -71,16 +72,7 @@ export const JULIA_STITCH_FLOW: FlowData = {
       id: 'cols-input',
       type: 'input',
       position: { x: 0, y: 40 },
-      data: {
-        label: 'cols',
-        value: 4,
-        dataType: 'number',
-        widgetType: 'slider',
-        min: 1,
-        max: 8,
-        step: 1,
-        description: 'Grid columns',
-      },
+      data: { field: { name: 'cols', description: 'Grid columns', type: { kind: 'number', min: 1, max: 8, step: 1, widget: 'slider', default: 4 } } },
     },
     {
       id: 'julia-gen',
@@ -175,6 +167,7 @@ const WG = (id: string) => ({
 });
 
 export const WORLDGEN_FLOW: FlowData = {
+  format: FLOW_FORMAT,
   id: 'example-worldgen',
   name: 'Worldgen Studio',
   version: '1.0.0',
@@ -184,81 +177,73 @@ export const WORLDGEN_FLOW: FlowData = {
       id: 'wg-seed',
       type: 'input',
       position: { x: 0, y: 40 },
-      data: { label: 'seed', value: 11, dataType: 'number', widgetType: 'number' },
+      data: { field: { name: 'seed', type: { kind: 'number', default: 11 } } },
     },
     {
       id: 'wg-water',
       type: 'input',
       position: { x: 0, y: 200 },
-      data: {
-        label: 'waterLevel',
-        value: 0.35,
-        dataType: 'number',
-        widgetType: 'slider',
-        min: 0,
-        max: 1,
-        step: 0.05,
-      },
+      data: { field: { name: 'waterLevel', type: { kind: 'number', min: 0, max: 1, step: 0.05, widget: 'slider', default: 0.35 } } },
     },
     {
       id: 'wg-size',
       type: 'input',
       position: { x: -380, y: -120 },
-      data: { label: 'world size', value: 96, dataType: 'number', widgetType: 'slider', min: 32, max: 256 },
+      data: { field: { name: 'world_size', label: 'world size', type: { kind: 'number', min: 32, max: 256, widget: 'slider', default: 96 } } },
     },
     {
       id: 'wg-elev-scale',
       type: 'input',
       position: { x: -380, y: -300 },
-      data: { label: 'elevation scale', value: 0.02, dataType: 'number', widgetType: 'slider', min: 0.005, max: 0.1, step: 0.005 },
+      data: { field: { name: 'elevation_scale', label: 'elevation scale', type: { kind: 'number', min: 0.005, max: 0.1, step: 0.005, widget: 'slider', default: 0.02 } } },
     },
     {
       id: 'wg-elev-octaves',
       type: 'input',
       position: { x: -380, y: -420 },
-      data: { label: 'elevation octaves', value: 4, dataType: 'number', widgetType: 'slider', min: 1, max: 6 },
+      data: { field: { name: 'elevation_octaves', label: 'elevation octaves', type: { kind: 'number', min: 1, max: 6, widget: 'slider', default: 4 } } },
     },
     {
       id: 'wg-cells',
       type: 'input',
       position: { x: -380, y: 320 },
-      data: { label: 'voronoi cells', value: 7, dataType: 'number', widgetType: 'slider', min: 2, max: 24 },
+      data: { field: { name: 'voronoi_cells', label: 'voronoi cells', type: { kind: 'number', min: 2, max: 24, widget: 'slider', default: 7 } } },
     },
     {
       id: 'wg-moist-scale',
       type: 'input',
       position: { x: -380, y: 560 },
-      data: { label: 'moisture scale', value: 0.03, dataType: 'number', widgetType: 'slider', min: 0.005, max: 0.1, step: 0.005 },
+      data: { field: { name: 'moisture_scale', label: 'moisture scale', type: { kind: 'number', min: 0.005, max: 0.1, step: 0.005, widget: 'slider', default: 0.03 } } },
     },
     {
       id: 'wg-moist-octaves',
       type: 'input',
       position: { x: -380, y: 680 },
-      data: { label: 'moisture octaves', value: 3, dataType: 'number', widgetType: 'slider', min: 1, max: 6 },
+      data: { field: { name: 'moisture_octaves', label: 'moisture octaves', type: { kind: 'number', min: 1, max: 6, widget: 'slider', default: 3 } } },
     },
     {
       id: 'wg-strength',
       type: 'input',
       position: { x: 560, y: -180 },
-      data: { label: 'ridge strength', value: 1, dataType: 'number', widgetType: 'slider', min: 0, max: 1, step: 0.05 },
+      data: { field: { name: 'ridge_strength', label: 'ridge strength', type: { kind: 'number', min: 0, max: 1, step: 0.05, widget: 'slider', default: 1 } } },
     },
     {
       id: 'wg-exponent',
       type: 'input',
       position: { x: 1060, y: -160 },
-      data: { label: 'shape exponent', value: 1.6, dataType: 'number', widgetType: 'slider', min: 0.3, max: 3, step: 0.1 },
+      data: { field: { name: 'shape_exponent', label: 'shape exponent', type: { kind: 'number', min: 0.3, max: 3, step: 0.1, widget: 'slider', default: 1.6 } } },
     },
     {
       id: 'wg-terraces',
       type: 'input',
       position: { x: 1060, y: -40 },
-      data: { label: 'terraces', value: 0, dataType: 'number', widgetType: 'slider', min: 0, max: 12 },
+      data: { field: { name: 'terraces', type: { kind: 'number', min: 0, max: 12, widget: 'slider', default: 0 } } },
     },
     {
       id: 'wg-amplitude',
       type: 'input',
       position: { x: 1560, y: 100 },
-      data: { label: 'amplitude', value: 30, dataType: 'number', widgetType: 'slider', min: 4, max: 64 },
+      data: { field: { name: 'amplitude', type: { kind: 'number', min: 4, max: 64, widget: 'slider', default: 30 } } },
     },
     {
       id: 'wg-perlin',
@@ -493,30 +478,31 @@ const MANDELBROT_CONTRACT: BlockContract = {
 
 const MB_IN = (
   id: string,
-  label: string,
+  name: string,
   value: number,
   y: number,
-  extra: Record<string, unknown> = {}
+  constraints: { min?: number; max?: number; step?: number; widget?: 'slider' } = {}
 ): FlowData['nodes'][number] => ({
   id,
   type: 'input',
   position: { x: 0, y },
-  data: { label, value, dataType: 'number', widgetType: 'number', ...extra },
+  data: { field: { name, type: { kind: 'number', ...constraints, default: value } } },
 });
 
 export const MANDELBROT_FLOW: FlowData = {
+  format: FLOW_FORMAT,
   id: 'example-mandelbrot',
   name: 'Mandelbrot',
   version: '1.0.0',
   createdAt: 0,
   nodes: [
-    MB_IN('m-iter', 'iterations', 80, 0, { widgetType: 'slider', min: 16, max: 256 }),
+    MB_IN('m-iter', 'iterations', 80, 0, { widget: 'slider', min: 16, max: 256 }),
     MB_IN('m-remin', 'reMin', -2.5, 110, { step: 0.05 }),
     MB_IN('m-remax', 'reMax', 1.0, 190, { step: 0.05 }),
     MB_IN('m-immin', 'imMin', -1.25, 270, { step: 0.05 }),
     MB_IN('m-immax', 'imMax', 1.25, 350, { step: 0.05 }),
-    MB_IN('m-width', 'width', 128, 430, { widgetType: 'slider', min: 16, max: 256 }),
-    MB_IN('m-height', 'height', 96, 540, { widgetType: 'slider', min: 16, max: 192 }),
+    MB_IN('m-width', 'width', 128, 430, { widget: 'slider', min: 16, max: 256 }),
+    MB_IN('m-height', 'height', 96, 540, { widget: 'slider', min: 16, max: 192 }),
     {
       id: 'm-gen',
       type: 'code',
@@ -669,27 +655,30 @@ export const ROM_BUILD_CONTRACT: BlockContract = {
   },
 };
 
-// Scalar parameters, edited densely in ONE Form node and bundled into a single
-// `params` object that feeds the reusable generator group. (Offset lists are
-// kept as separate list constants — the Form widget has no list field.)
-const ROM_FORM_FIELDS = [
-  { name: 'data', dataType: 'string', widgetType: 'textarea', value: '0123456789abcdef' },
-  { name: 'sourceBase', label: 'source base', dataType: 'number', widgetType: 'slider', min: 2, max: 64, value: 16 },
-  { name: 'targetBase', label: 'target base', dataType: 'number', widgetType: 'slider', min: 2, max: 16, value: 16 },
-  { name: 'bitWidth', dataType: 'number', widgetType: 'slider', min: 1, max: 64, value: 2 },
-  { name: 'wordsPerRow', label: 'words / row', dataType: 'number', widgetType: 'slider', min: 1, max: 64, value: 8 },
-  { name: 'xStagger', dataType: 'enum', widgetType: 'select', options: ['none', 'even', 'odd'], value: 'none' },
-  { name: 'zStagger', dataType: 'enum', widgetType: 'select', options: ['none', 'even', 'odd'], value: 'none' },
-  { name: 'staggerIntersectionMode', dataType: 'enum', widgetType: 'select', options: ['xor', 'min', 'max'], value: 'xor' },
-  { name: 'invertWord', dataType: 'boolean', widgetType: 'toggle', value: true },
-  { name: 'solidBlockOn0', dataType: 'boolean', widgetType: 'toggle', value: true },
-  { name: 'redstoneBlockOn15', dataType: 'boolean', widgetType: 'toggle', value: true },
-  { name: 'solidBlock', dataType: 'string', widgetType: 'text', value: 'minecraft:red_concrete' },
+// Scalar parameters: one input node per field, shown together as one section
+// of the flow's interface, and packed by a Bundle node into the single
+// `params` object that feeds the reusable generator group. (Offset lists stay
+// separate list constants.)
+const STAGGER = ['none', 'even', 'odd'];
+const ROM_FIELDS: FlowField[] = [
+  { name: 'data', type: { kind: 'string', multiline: true, default: '0123456789abcdef' } },
+  { name: 'sourceBase', label: 'source base', width: 'half', type: { kind: 'number', widget: 'slider', min: 2, max: 64, default: 16 } },
+  { name: 'targetBase', label: 'target base', width: 'half', type: { kind: 'number', widget: 'slider', min: 2, max: 16, default: 16 } },
+  { name: 'bitWidth', width: 'half', type: { kind: 'number', widget: 'slider', min: 1, max: 64, default: 2 } },
+  { name: 'wordsPerRow', label: 'words / row', width: 'half', type: { kind: 'number', widget: 'slider', min: 1, max: 64, default: 8 } },
+  { name: 'xStagger', width: 'half', type: { kind: 'enum', options: STAGGER, default: 'none' } },
+  { name: 'zStagger', width: 'half', type: { kind: 'enum', options: STAGGER, default: 'none' } },
+  { name: 'staggerIntersectionMode', type: { kind: 'enum', options: ['xor', 'min', 'max'], default: 'xor' } },
+  { name: 'invertWord', width: 'half', type: { kind: 'boolean', default: true } },
+  { name: 'solidBlockOn0', width: 'half', type: { kind: 'boolean', default: true } },
+  { name: 'redstoneBlockOn15', width: 'half', type: { kind: 'boolean', default: true } },
+  { name: 'solidBlock', width: 'half', type: { kind: 'string', default: 'minecraft:red_concrete' } },
 ];
+const romInputId = (name: string) => `rom-in-${name}`;
 
-// The same fields as an unbundle field list + an object FlowType (the form's
-// bundled `params` output / the group's `params` boundary input).
-const ROM_PARAM_BUNDLE_FIELDS = ROM_FORM_FIELDS.map((f) => ({ name: f.name }));
+// The same fields as a bundle / unbundle field list + an object FlowType (the
+// bundled `params` object / the group's `params` boundary input).
+const ROM_PARAM_BUNDLE_FIELDS = ROM_FIELDS.map((f) => ({ name: f.name }));
 const ROM_PARAMS_TYPE = {
   kind: 'object' as const,
   fields: {
@@ -716,17 +705,23 @@ const romUnbundleEdge = (field: string) => ({
   targetHandle: field,
 });
 
-// roms.py generator, organised cleanly: one dense parameter Form + three
-// spatial-offset list constants feed a reusable `group` module (Unbundle →
-// build-rom), previewed by a viewer and exposed as an output.
+// roms.py generator, organised cleanly: the parameters are plain input nodes,
+// grouped as one "ROM Parameters" section of the flow's interface. A Bundle
+// packs them, and with three spatial-offset list constants they feed a
+// reusable `group` module (Unbundle → build-rom), previewed by a viewer and
+// exposed as an output.
 export const EXAMPLE_ROM_GENERATOR_FLOW: FlowData = {
+  format: FLOW_FORMAT,
   id: 'example-rom-generator',
   name: 'ROM Generator',
   version: '2',
   createdAt: 0,
   nodes: [
-    { id: 'rom-form', type: 'form', position: { x: 0, y: 0 },
-      data: { label: 'ROM Parameters', fields: ROM_FORM_FIELDS, bundle: { enabled: true, name: 'params' } } },
+    ...ROM_FIELDS.map((field, index): FlowData['nodes'][number] => ({
+      id: romInputId(field.name), type: 'input', position: { x: -340, y: index * 110 }, data: { field },
+    })),
+    { id: 'rom-params', type: 'bundle', position: { x: 60, y: 220 },
+      data: { label: 'params', bundleFields: ROM_PARAM_BUNDLE_FIELDS } },
 
     { id: 'c-xoff', type: 'constant', position: { x: 40, y: 560 },
       data: { label: 'xOffsets', dataType: 'list', value: [2] } },
@@ -748,7 +743,7 @@ export const EXAMPLE_ROM_GENERATOR_FLOW: FlowData = {
           edges: ROM_PARAM_BUNDLE_FIELDS.map((f) => romUnbundleEdge(f.name)),
         },
         groupInputs: [
-          { name: 'params', internalNodeId: 'rg-unbundle', internalHandle: 'input', externalNodeId: 'rom-form', externalHandle: 'params', type: ROM_PARAMS_TYPE },
+          { name: 'params', internalNodeId: 'rg-unbundle', internalHandle: 'input', externalNodeId: 'rom-params', externalHandle: 'output', type: ROM_PARAMS_TYPE },
           { name: 'xOffsets', internalNodeId: 'rg-build', internalHandle: 'xOffsets', externalNodeId: 'c-xoff', externalHandle: 'output', type: ROM_LIST_TYPE },
           { name: 'yOffsets', internalNodeId: 'rg-build', internalHandle: 'yOffsets', externalNodeId: 'c-yoff', externalHandle: 'output', type: ROM_LIST_TYPE },
           { name: 'zOffsets', internalNodeId: 'rg-build', internalHandle: 'zOffsets', externalNodeId: 'c-zoff', externalHandle: 'output', type: ROM_LIST_TYPE },
@@ -762,13 +757,27 @@ export const EXAMPLE_ROM_GENERATOR_FLOW: FlowData = {
     { id: 'rom-out', type: 'output', position: { x: 820, y: 420 }, data: { label: 'rom' } },
   ],
   edges: [
-    { id: 'e-params', source: 'rom-form', target: 'rom-group', sourceHandle: 'params', targetHandle: 'params' },
+    ...ROM_FIELDS.map((field) => ({ id: `e-in-${field.name}`, source: romInputId(field.name), target: 'rom-params', sourceHandle: 'output', targetHandle: field.name })),
+    { id: 'e-params', source: 'rom-params', target: 'rom-group', sourceHandle: 'output', targetHandle: 'params' },
     { id: 'e-xoff', source: 'c-xoff', target: 'rom-group', sourceHandle: 'output', targetHandle: 'xOffsets' },
     { id: 'e-yoff', source: 'c-yoff', target: 'rom-group', sourceHandle: 'output', targetHandle: 'yOffsets' },
     { id: 'e-zoff', source: 'c-zoff', target: 'rom-group', sourceHandle: 'output', targetHandle: 'zOffsets' },
     { id: 'e-rom-view', source: 'rom-group', target: 'rom-view', sourceHandle: 'rom', targetHandle: 'input' },
     { id: 'e-rom-out', source: 'rom-group', target: 'rom-out', sourceHandle: 'rom', targetHandle: 'input' },
   ],
+  interface: {
+    version: 1,
+    inputs: [{
+      section: {
+        id: 'rom-parameters',
+        label: 'ROM Parameters',
+        description: 'The data to store and how each word is laid out in the ROM.',
+        columns: 2,
+        items: ROM_FIELDS.map((field) => ({ field: romInputId(field.name) })),
+      },
+    }],
+    outputs: [],
+  },
 };
 
 export const EXAMPLE_FLOWS: FlowData[] = [...[showcaseNew, showcase0, showcase1, showcase2, showcase3].map(graph => ({ ...graph, createdAt: 0 } as unknown as FlowData)), JULIA_STITCH_FLOW, WORLDGEN_FLOW, MANDELBROT_FLOW, EXAMPLE_ROM_GENERATOR_FLOW];

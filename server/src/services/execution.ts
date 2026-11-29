@@ -15,7 +15,7 @@ import {
   type RunRecord,
 } from '../db/index.js';
 import type { FlowData } from '@flow/core';
-import { migrateLegacyNodeTypes } from '@flow/core';
+import { fieldOf, isFieldNode } from '@flow/core';
 import { getFoldedFlow } from './flowFolding.js';
 import type {
   Run,
@@ -287,7 +287,6 @@ export class ExecutionService {
       flowApiId?: string;
     } = {}
   ): Promise<Run> {
-    flow = migrateLegacyNodeTypes(flow);
     // Create or use existing run
     const runId = options.runId || await this.createRun(flow.id, inputs, {
       flowApiId: options.flowApiId,
@@ -317,13 +316,7 @@ export class ExecutionService {
       // Constant inputs keep their baked values — they can't be overridden.
       const fold = getFoldedFlow(flow);
       const constantLabels = new Set(
-        flow.nodes
-          .filter(
-            (n) =>
-              n.type === 'input' &&
-              n.data.config?.isConstant
-          )
-          .map((n) => n.data.label || n.id)
+        flow.nodes.filter((n) => isFieldNode(n) && n.data.isConstant).map((n) => fieldOf(n).name)
       );
       const foldedInputs = Object.fromEntries(
         Object.entries(inputs).filter(([key]) => !constantLabels.has(key))
@@ -522,7 +515,6 @@ export class ExecutionService {
       flowApiId?: string;
     } = {}
   ): Promise<{ runId: string; statusUrl: string; resultUrl: string }> {
-    flow = migrateLegacyNodeTypes(flow);
     // Create the run
     const runId = await this.createRun(flow.id, inputs, {
       flowApiId: options.flowApiId,
@@ -587,17 +579,12 @@ export class ExecutionService {
    */
   private mapInputsToFlow(flow: FlowData, inputs: Record<string, unknown>): FlowData {
     const mappedNodes = flow.nodes.map(node => {
-      // Check if this is an input node
-      if (node.type !== 'input') {
+      // Only exposed input nodes take caller values; constants keep theirs.
+      if (!isFieldNode(node) || node.data.isConstant) {
         return node;
       }
 
-      // Skip constant inputs
-      if (node.data.config?.isConstant) {
-        return node;
-      }
-
-      const label = node.data.label || node.id;
+      const label = fieldOf(node).name;
       
       // Check if we have an input value for this node
       if (label in inputs) {

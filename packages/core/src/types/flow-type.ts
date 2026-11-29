@@ -13,27 +13,38 @@ export type FlowType =
       min?: number;
       max?: number;
       step?: number;
+      /** Whole numbers only. */
+      integer?: boolean;
       default?: number;
       widget?: 'input' | 'slider';
     }
   | { kind: 'string'; default?: string; multiline?: boolean; required?: boolean }
   | { kind: 'boolean'; default?: boolean }
   | { kind: 'enum'; options: Array<string | number>; labels?: Record<string, string>; default?: string | number }
-  | { kind: 'palette'; default?: import('../tools/fields.js').PaletteChoice }
+  | { kind: 'palette'; default?: PaletteChoice; /** Presets the author allows; all when omitted. */ presets?: string[] }
   | { kind: 'username'; default?: string }
-  | { kind: 'file'; accept?: string[]; maxBytes?: number }
+  | { kind: 'file'; accept?: string[]; maxBytes?: number; /** A file bundled with the flow as the default. */ default?: unknown }
   | { kind: 'set'; options: string[]; labels?: Record<string, string>; default?: string[] }
   | { kind: 'native'; className: string }
   | { kind: 'animation' }
   | { kind: 'simulation' }
   | { kind: 'chart' }
-  | { kind: 'block'; default?: string } // domain: a minecraft block id
-  | { kind: 'schematic' } // domain: nucleation Schematic
-  | { kind: 'image' } // domain
+  | { kind: 'block'; default?: string; /** Restrict choices to a block tag. */ tag?: string; /** Restrict choices to a block kind. */ blockKind?: string } // domain: a minecraft block id
+  | { kind: 'schematic'; default?: unknown } // domain: nucleation Schematic
+  | { kind: 'image'; default?: unknown } // domain
   | { kind: 'vec3'; default?: [number, number, number] }
   | { kind: 'list'; of: FlowType; default?: unknown[]; length?: number } // length set ⇒ fixed-size
   | { kind: 'object'; fields: Record<string, FlowType> }
-  | { kind: 'unknown' }; // fallback → JSON editor / JSON tree
+  | { kind: 'unknown'; default?: unknown }; // fallback → JSON editor / JSON tree
+
+/** A palette selection: a named preset adjusted by includes, excludes and replacements. */
+export interface PaletteChoice {
+  preset: string;
+  include: string[];
+  exclude: string[];
+  replace: Record<string, string>;
+}
+export const DEFAULT_PALETTE: PaletteChoice = { preset: 'solid', include: [], exclude: [], replace: {} };
 
 export type FlowTypeKind = FlowType['kind'];
 
@@ -59,7 +70,8 @@ export function defaultValueForType(type: FlowType): unknown {
     case 'palette': return type.default ?? { preset: 'solid', include: [], exclude: [], replace: {} };
     case 'set': return type.default ?? [];
     case 'username': return type.default ?? '';
-    case 'file': case 'native': case 'animation': case 'simulation': case 'chart': return null;
+    case 'file': return type.default ?? null;
+    case 'native': case 'animation': case 'simulation': case 'chart': return null;
     case 'block':
       return type.default ?? 'minecraft:stone';
     case 'vec3':
@@ -76,7 +88,7 @@ export function defaultValueForType(type: FlowType): unknown {
     case 'schematic':
     case 'image':
     case 'unknown':
-      return null;
+      return type.default ?? null;
   }
 }
 
@@ -100,6 +112,7 @@ export function validateValue(type: FlowType, value: unknown): string | null {
       if (typeof value !== 'number' || !Number.isFinite(value)) return 'expected a finite number';
       if (type.min !== undefined && value < type.min) return `must be ≥ ${type.min}`;
       if (type.max !== undefined && value > type.max) return `must be ≤ ${type.max}`;
+      if (type.integer && !Number.isInteger(value)) return 'must be a whole number';
       return null;
     }
     case 'string':

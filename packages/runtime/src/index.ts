@@ -22,11 +22,12 @@ import {
   exportSchematicBytes,
   extractScriptContract,
   extractWireMeta,
-  getToolInputContract,
+  getFlowContract,
+  assertFlowFormat,
+  fieldLabel,
   initializeSchematicProvider,
   isSimpleScriptSource,
   loadedNucleationModule,
-  migrateFlowToV2,
   packFlowBundle,
   setNucleationModule,
   unpackFlowBundle,
@@ -42,7 +43,6 @@ import {
 
 export {
   compileFlow,
-  migrateFlowToV2,
   packFlowBundle,
   unpackFlowBundle,
   exportSchematicBytes,
@@ -59,9 +59,13 @@ export {
 export interface FlowInputPortInfo {
   id: string;
   name: string;
+  label: string;
+  description?: string;
   type: string;
   defaultValue: unknown;
   required: boolean;
+  /** Label of the section the input belongs to, if any. */
+  section?: string;
 }
 
 export interface FlowOutputPortInfo {
@@ -81,7 +85,7 @@ export interface FlowAssetInfo {
 export interface FlowInspection {
   name: string;
   description?: string;
-  schemaVersion: number;
+  format: number;
   nodeCount: number;
   edgeCount: number;
   nodeTypes: Record<string, number>;
@@ -154,7 +158,7 @@ export function isFlowZipBytes(bytes: Uint8Array): boolean {
 
 /**
  * Parse any Flow input (`.flow` ZIP bytes, UTF-8 JSON bytes/string, or Flow object)
- * and normalize it to canonical Flow v2 via `migrateFlowToV2`.
+ * Only format 3 documents are accepted.
  */
 export function parseFlowInput(source: FlowLike | string | Uint8Array): FlowLike {
   let raw: unknown;
@@ -174,13 +178,12 @@ export function parseFlowInput(source: FlowLike | string | Uint8Array): FlowLike
   if (!raw || typeof raw !== 'object' || !Array.isArray((raw as FlowLike).nodes)) {
     throw new Error('Invalid flow document: expected an object with a `nodes` array');
   }
-  const normalized = {
+  assertFlowFormat(raw);
+  const migrated = {
     ...(raw as Record<string, unknown>),
     nodes: (raw as FlowLike).nodes,
     edges: Array.isArray((raw as FlowLike).edges) ? (raw as FlowLike).edges : [],
   } as FlowLike & { metadata?: Record<string, unknown> };
-
-  const migrated = migrateFlowToV2(normalized) as FlowLike;
   // Auto-derive missing contracts for hand-authored SimpleScript code/script
   // nodes so CLI/headless callers don't need the editor to pre-parse them.
   for (const node of migrated.nodes) {
@@ -239,19 +242,24 @@ export function inspectFlow(source: FlowLike | string | Uint8Array): FlowInspect
     }
   }
 
-  const contractInputs = getToolInputContract(flow as any).fields;
-  const inputs: FlowInputPortInfo[] = contractInputs.map((field) => ({
-    id: field.node.id,
-    name: field.name,
-    type: String(field.type.kind),
-    defaultValue: field.default,
-    required: Boolean(field.presentation?.required),
+  const contract = getFlowContract(flow as any);
+  const sectionLabels = new Map<string, string>();
+  for (const item of contract.interface.inputs) if ('section' in item) sectionLabels.set(item.section.id, item.section.label);
+  const inputs: FlowInputPortInfo[] = contract.fields.map((f) => ({
+    id: f.nodeId,
+    name: f.name,
+    label: fieldLabel(f.field),
+    ...(f.field.description ? { description: f.field.description } : {}),
+    type: String(f.type.kind),
+    defaultValue: f.default,
+    required: Boolean(f.field.required),
+    ...(f.section ? { section: sectionLabels.get(f.section) } : {}),
   }));
 
   return {
     name: flow.metadata?.name || flow.name || 'Untitled Flow',
     description: flow.metadata?.description || flow.description,
-    schemaVersion: flow.metadata?.schemaVersion ?? 2,
+    format: (flow as { format?: number }).format ?? 3,
     nodeCount: flow.nodes.length,
     edgeCount: flow.edges.length,
     nodeTypes,
@@ -330,13 +338,13 @@ export async function runFlow(
 
   // Merge flow defaults with caller overrides (matching by contract name, label, or node id).
   const mergedInputs: Record<string, unknown> = { ...compiled.inputs };
-  const inputContract = getToolInputContract(flow as any).fields;
+  const inputContract = getFlowContract(flow as any).fields;
   const byName = new Map(inputContract.map((f) => [f.name, f]));
-  const byId = new Map(inputContract.map((f) => [f.node.id, f]));
+  const byId = new Map(inputContract.map((f) => [f.nodeId, f]));
   // A label only identifies an input when exactly one input carries it.
   const byLabel = new Map<string, (typeof inputContract)[number] | null>();
   for (const f of inputContract) {
-    for (const label of new Set([f.node.data?.label, f.presentation?.label])) {
+    for (const label of new Set([f.field.label])) {
       if (typeof label !== 'string' || !label) continue;
       byLabel.set(label, byLabel.has(label) ? null : f);
     }

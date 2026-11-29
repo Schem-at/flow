@@ -8,6 +8,7 @@
  */
 
 import { useMemo, useRef, useState } from 'react';
+import { FLOW_FORMAT } from '@flow/core';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
@@ -78,7 +79,7 @@ export function FlowManager({ isOpen, onClose }: FlowManagerProps) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ name, nodes: [], edges: [] }),
+        body: JSON.stringify({ name, format: FLOW_FORMAT, nodes: [], edges: [] }),
       });
       const json = await res.json();
       if (!json.success) throw new Error(json.error || 'Could not create flow');
@@ -87,7 +88,7 @@ export function FlowManager({ isOpen, onClose }: FlowManagerProps) {
     onSuccess: (flow) => {
       queryClient.invalidateQueries({ queryKey: ['flows'] });
       setNewName('');
-      loadFlow({ id: flow.id, name: flow.name, version: flow.version || '1.0.0', nodes: [], edges: [], createdAt: Date.now() });
+      loadFlow({ format: FLOW_FORMAT, id: flow.id, name: flow.name, version: flow.version || '1.0.0', nodes: [], edges: [], createdAt: Date.now() });
       useFlowStore.getState().setFlowId(flow.id);
       useFlowStore.getState().setFlowName(flow.name);
       navigate(`/flow/${flow.id}`);

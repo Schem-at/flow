@@ -20,7 +20,6 @@ import {
   Pi,
   Package,
   PackageOpen,
-  FormInput,
   ScanEye,
   Boxes,
   Ungroup,
@@ -28,6 +27,7 @@ import {
   Repeat,
 } from 'lucide-react';
 import { useFlowStore, type FlowNode } from '../../store/flowStore';
+import { newInputNodeData, type NewInputKind } from '../../lib/inputFields';
 import { defaultMapData } from '../../lib/makeMap';
 
 interface NodeTemplate {
@@ -39,7 +39,8 @@ interface NodeTemplate {
   bg: string;
   keywords: string[];
   defaultValue?: unknown;
-  dataType?: 'number' | 'string' | 'boolean';
+  /** Input nodes: the kind of field the node starts with. */
+  inputKind?: NewInputKind;
   config?: Record<string, unknown>;
   /** Extra top-level node fields (e.g. zIndex for backdrops). */
   nodeProps?: Record<string, unknown>;
@@ -74,9 +75,7 @@ const nodeTemplates: NodeTemplate[] = [
     color: 'text-purple-400',
     bg: 'bg-purple-500/10',
     keywords: ['number', 'input', 'numeric', 'slider', 'value', 'integer', 'float'],
-    dataType: 'number',
-    defaultValue: 0,
-    config: { widgetType: 'number' },
+    inputKind: 'number',
   },
   {
     type: 'input',
@@ -86,9 +85,7 @@ const nodeTemplates: NodeTemplate[] = [
     color: 'text-purple-400',
     bg: 'bg-purple-500/10',
     keywords: ['text', 'input', 'string', 'textarea', 'field', 'name', 'label'],
-    dataType: 'string',
-    defaultValue: '',
-    config: { widgetType: 'text' },
+    inputKind: 'string',
   },
   {
     type: 'input',
@@ -98,12 +95,11 @@ const nodeTemplates: NodeTemplate[] = [
     color: 'text-purple-400',
     bg: 'bg-purple-500/10',
     keywords: ['boolean', 'input', 'toggle', 'switch', 'true', 'false', 'flag', 'checkbox'],
-    dataType: 'boolean',
-    defaultValue: false,
-    config: { widgetType: 'boolean' },
+    inputKind: 'boolean',
   },
   {
     type: 'file_input',
+    inputKind: 'file',
     label: 'File Input',
     Icon: Upload,
     description: 'Load file (schematic, image, CSV, etc.)',
@@ -115,7 +111,7 @@ const nodeTemplates: NodeTemplate[] = [
     type: 'output',
     label: 'Output',
     Icon: ArrowRightFromLine,
-    description: 'Tool output (for subflows) with optional download',
+    description: 'Tool output with optional download',
     color: 'text-cyan-400',
     bg: 'bg-cyan-500/10',
     keywords: ['output', 'export', 'download', 'save', 'return', 'result'],
@@ -161,16 +157,6 @@ const nodeTemplates: NodeTemplate[] = [
     config: { bundleFields: [{ name: 'a' }, { name: 'b' }] },
   },
   {
-    type: 'form',
-    label: 'Form',
-    Icon: FormInput,
-    description: 'Dense multi-field input form (one node, many fields)',
-    color: 'text-indigo-300',
-    bg: 'bg-indigo-500/10',
-    keywords: ['form', 'input', 'fields', 'inputs', 'dense', 'params', 'parameters', 'group inputs'],
-    config: { fields: [{ name: 'a', dataType: 'number', widgetType: 'number', value: 0 }], bundle: { enabled: false, name: 'values' } },
-  },
-  {
     type: 'inspect',
     label: 'Inspect',
     Icon: ScanEye,
@@ -207,7 +193,7 @@ const nodeTemplates: NodeTemplate[] = [
     description: 'Collapse selected nodes into one group node',
     color: 'text-indigo-300',
     bg: 'bg-indigo-500/10',
-    keywords: ['group', 'collapse', 'subflow', 'subgraph', 'merge', 'fold', 'combine', 'nest'],
+    keywords: ['group', 'collapse', 'subgraph', 'merge', 'fold', 'combine', 'nest'],
     action: 'group',
   },
   {
@@ -217,7 +203,7 @@ const nodeTemplates: NodeTemplate[] = [
     description: 'Inline the selected group back into the flow',
     color: 'text-indigo-300',
     bg: 'bg-indigo-500/10',
-    keywords: ['ungroup', 'expand', 'inline', 'explode', 'unfold', 'flatten', 'subflow'],
+    keywords: ['ungroup', 'expand', 'inline', 'explode', 'unfold', 'flatten'],
     action: 'ungroup',
   },
   {
@@ -384,9 +370,10 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       nodeData.code = getDefaultCode();
     }
 
-    if (template.dataType) {
-      nodeData.dataType = template.dataType;
-      nodeData.value = template.defaultValue;
+    if (template.inputKind) {
+      // One input node is one field; nothing else describes it.
+      delete nodeData.label;
+      Object.assign(nodeData, newInputNodeData(template.inputKind, nodes));
     }
 
     if (template.config) {

@@ -581,6 +581,8 @@ declare const input: {
   field(name: string): RustField | null;
   image(name: string): any;
   any(name: string, defaultValue?: unknown): any;
+  /** All the values of an input group, arriving on one wire. */
+  object<T extends Record<string, any> = Record<string, any>>(name: string, defaultValue?: T): T;
 };
 
 /** Fast Rust-backed Minecraft build canvas (auto-batched set() + bulk Rust shapes & fillExpr). */

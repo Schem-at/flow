@@ -10,6 +10,7 @@ import { Hono } from 'hono';
 import { eq } from 'drizzle-orm';
 import { db, flows, executions, schematics, type NewExecution, type NewSchematic } from '../db/index.js';
 import type { FlowData } from '@flow/core';
+import { assertFlowFormat } from '@flow/core';
 import { getFoldedFlow } from '../services/flowFolding.js';
 import { parseToolTimeoutMs, QueueFullError, toolJobStore } from '../services/toolJobs.js';
 import {
@@ -78,6 +79,13 @@ executeRouter.post('/', async (c) => {
       flow = JSON.parse(storedFlow.jsonContent);
     } else {
       return c.json({ success: false, error: 'Either flowData or flowId is required' }, 400);
+    }
+
+    // Only format 3 documents are executable; older flows have to be ported.
+    try {
+      assertFlowFormat(flow);
+    } catch (error) {
+      return c.json({ success: false, error: (error as Error).message }, 400);
     }
 
     // Create execution record

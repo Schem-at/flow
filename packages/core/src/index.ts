@@ -48,10 +48,6 @@ export {
   isBranchNodeData,
   isRepeatNodeData,
   isExportNodeData,
-  migrateFlowToV2,
-  migrateLegacyNodeTypes,
-  LEGACY_NODE_TYPES,
-  lowerSubflowNodes,
   type CompiledBlock,
   type CompileOptions,
   type ExtractedScriptContract,
@@ -68,7 +64,6 @@ export {
   type RepeatNodeData,
   type ExportNodeData,
   type ExportFormat,
-  type MigrateOptions,
   type GroupSubgraph,
   type GroupNodeLike,
   type GroupEdge,
@@ -98,14 +93,6 @@ export {
   type SchematicExportFormat,
   type ZipEntryInput,
 } from './serialization/index.js';
-
-// Form meta-node (dense multi-field input form; expands to input + bundle nodes)
-export {
-  expandFormNodes,
-  isFormNodeData,
-  type FormField,
-  type FormNodeData,
-} from './compile/form.js';
 
 // Flow assets (binary payloads bundled inside flows via asset nodes)
 export {
@@ -264,12 +251,12 @@ export {
 } from './worker/index.js';
 
 // Version
-export { validateToolInputs } from './tools/validate.js';
+export { validateInputs } from './tools/validate.js';
 export { FlowToolClient } from './tools/ToolClient.js';
 export { lintTool, hasLintErrors, toolRuntime, TOOL_RUNTIMES, REMOTE_INPUT_KINDS, IMPLICIT_ANY_CODES, MAX_TOOL_TIMEOUT_SECONDS, type ToolLintIssue, type CodeDiagnostic, type LintToolOptions, type ToolRuntime } from './tools/lint.js';
 export { toolOutputPorts, type ToolOutputPort, type ToolOutputKind } from './tools/outputs.js';
 export const VERSION = '0.1.0';
 
-export { inputFieldType, DEFAULT_PALETTE, isToolFieldVisible, toolFieldPresentation, type ToolFieldPresentation, type PaletteChoice } from './tools/fields.js';
-
-export { getToolInputContract, inputName, inputDefault, TOOL_INPUT_TYPES, flowTypeInputSchema, type ToolInputField, type ToolInputNode, type InputJsonSchema } from './tools/input-contract.js';
+// Fields, the flow interface and the contract derived from them
+export * from './interface/index.js';
+export { DEFAULT_PALETTE, type PaletteChoice } from './types/flow-type.js';

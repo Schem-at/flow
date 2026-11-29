@@ -1,10 +1,10 @@
 /**
  * Resolve the skin assets a tool run needs BEFORE it enters the sandbox, on
  * the trusted host side, with fixed limits (8 lookups, 128 KB each, 10 s).
- * Inputs are keyed by the canonical API name (inputName || label || id), the
- * same key validateToolInputs and every caller use.
+ * Inputs are keyed by field name, the same key validateInputs and every
+ * caller use.
  */
-import { getToolInputContract } from "@flow/core";
+import { getFlowContract } from "@flow/core";
 import { ToolRunError } from "./toolJobs.js";
 
 export type SkinProfiles = Record<string, { skin: string; name: string; slim: boolean }>;
@@ -12,7 +12,7 @@ export type SkinProfiles = Record<string, { skin: string; name: string; slim: bo
 export function skinUsernames(graph: unknown, inputs: Record<string, unknown>): string[] {
     let fields;
     try {
-        fields = getToolInputContract(graph as any).fields;
+        fields = getFlowContract(graph as any).fields;
     } catch {
         return []; // A malformed graph fails later with a proper message.
     }

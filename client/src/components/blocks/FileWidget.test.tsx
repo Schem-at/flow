@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { FileWidget } from './ToolWidgets';
-import { validateToolInputs } from '@flow/core';
+import { validateInputs } from '@flow/core';
 
 afterEach(cleanup);
 it('stores uploads as a JSON-safe asset that survives saving and loading a graph', async () => {
@@ -13,7 +13,7 @@ it('stores uploads as a JSON-safe asset that survives saving and loading a graph
   await waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
   const saved = JSON.parse(JSON.stringify(onChange.mock.calls[0][0]));
   expect(saved).toMatchObject({ format: 'png', metadata: { name: 'skin.png', mimeType: 'image/png' } });
-  const inputs = validateToolInputs({ nodes: [{ id: 'file', type: 'input', data: { fieldType: { kind: 'file' } } }] }, { file: saved });
+  const inputs = validateInputs({ nodes: [{ id: 'file', type: 'input', data: { field: { name: 'file', type: { kind: 'file' } } } }] }, { file: saved });
   expect(inputs.file).toMatchObject({ data: new Uint8Array([1, 2]) });
 });
 

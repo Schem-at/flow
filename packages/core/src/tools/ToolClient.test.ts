@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FlowToolClient } from './ToolClient';
-import graph from '../../../../tools/image-to-schematic.json';
+import graph from '../../../../flows/image-to-schematic.json';
 
 const state = vi.hoisted(() => ({ clients: [] as any[], replies: [] as Array<() => Promise<any>> }));
 vi.mock('../worker/WorkerClient.js', () => ({ WorkerClient: class {

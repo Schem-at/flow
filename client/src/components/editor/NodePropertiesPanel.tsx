@@ -1,34 +1,20 @@
 /**
  * NodePropertiesPanel - Edit node properties in a modal
- * Supports unified input node with data type and widget settings
+ * For an input node: the canvas value and the field definition (data.field)
  */
 
-import { Hash, Type, ToggleLeft, Info, Lock, Unlock, Sliders, List } from 'lucide-react';
-import { useFlowStore, type InputWidgetType } from '../../store/flowStore';
-import type { DataType } from '../nodes/InputNode';
+import { Info, Lock, Unlock, SlidersHorizontal } from 'lucide-react';
+import { fieldDefault, fieldLabel, isFieldNode } from '@flow/core';
+import { useFlowStore } from '../../store/flowStore';
+import { FieldWidget } from '../blocks/widgets';
+import { InputFieldEditor } from '../blocks/InputFieldEditor';
 
 interface NodePropertiesPanelProps {
   nodeId: string;
 }
 
-// Widget options per data type
-const widgetOptionsForType: Record<DataType, { value: InputWidgetType; label: string; icon: typeof Hash }[]> = {
-  number: [
-    { value: 'number', label: 'Number Field', icon: Hash },
-    { value: 'slider', label: 'Range Slider', icon: Sliders },
-  ],
-  string: [
-    { value: 'text', label: 'Text Field', icon: Type },
-    { value: 'textarea', label: 'Text Area', icon: Type },
-    { value: 'select', label: 'Dropdown', icon: List },
-  ],
-  boolean: [
-    { value: 'boolean', label: 'Toggle', icon: ToggleLeft },
-  ],
-};
-
 export function NodePropertiesPanel({ nodeId }: NodePropertiesPanelProps) {
-  const { nodes, updateNodeData, setNodeOutput } = useFlowStore();
+  const { nodes, updateNodeData } = useFlowStore();
   const node = nodes.find((n) => n.id === nodeId);
 
   if (!node) {
@@ -42,53 +28,17 @@ export function NodePropertiesPanel({ nodeId }: NodePropertiesPanelProps) {
     );
   }
 
-  // Determine if this is an input node
-  const isInputNode = node.type === 'input' || node.type === 'file_input';
-
-  // Determine data type
-  const dataType: DataType = node.data.dataType || 
-'string';
-
-  // Determine widget type
-  const widgetType: InputWidgetType = node.data.widgetType || 
-    (dataType === 'number' ? 'number' : 
-     dataType === 'boolean' ? 'boolean' : 'text');
-
+  const isInputNode = isFieldNode(node);
+  const field = isInputNode ? node.data.field : undefined;
   const isConstant = node.data.isConstant ?? false;
-  const availableWidgets = widgetOptionsForType[dataType] || [];
-
-  const getNodeIcon = () => {
-    if (isInputNode) {
-      switch (widgetType) {
-        case 'slider': return Sliders;
-        case 'number': return Hash;
-        case 'boolean': return ToggleLeft;
-        case 'select': return List;
-        default: return Type;
-      }
-    }
-    return Info;
-  };
-
-  const getNodeColor = () => {
-    if (isInputNode) {
-      return { bg: 'bg-purple-500/10', border: 'border-purple-500/20', text: 'text-purple-400' };
-    }
-    return { bg: 'bg-neutral-500/10', border: 'border-neutral-500/20', text: 'text-neutral-400' };
-  };
-
-  const Icon = getNodeIcon();
-  const colors = getNodeColor();
-
-  const handleValueChange = (value: unknown) => {
-    updateNodeData(nodeId, { value });
-    // Update cached output
-    setNodeOutput(nodeId, { output: value });
-  };
+  const Icon = isInputNode ? SlidersHorizontal : Info;
+  const colors = isInputNode
+    ? { bg: 'bg-purple-500/10', border: 'border-purple-500/20', text: 'text-purple-400' }
+    : { bg: 'bg-neutral-500/10', border: 'border-neutral-500/20', text: 'text-neutral-400' };
 
   const getNodeTitle = () => {
     if (isInputNode) {
-      return `${dataType.charAt(0).toUpperCase() + dataType.slice(1)} Input`;
+      return field ? fieldLabel(field) : 'Input';
     }
     return node.type?.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase()) || 'Node';
   };
@@ -139,192 +89,32 @@ export function NodePropertiesPanel({ nodeId }: NodePropertiesPanelProps) {
 
       {/* Properties */}
       <div className="space-y-5">
-        {/* Label */}
-        <div>
-          <label className="block text-sm font-medium text-neutral-300 mb-2">Label</label>
-          <input
-            type="text"
-            value={node.data.label || ''}
-            onChange={(e) => updateNodeData(nodeId, { label: e.target.value })}
-            className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-sm focus:outline-none focus:border-purple-500"
-            placeholder="Enter node label..."
-          />
-        </div>
-
-        {/* Widget Type Selection (for input nodes with multiple options) */}
-        {isInputNode && availableWidgets.length > 1 && (
+        {/* Label (an input node's label is part of its field, below) */}
+        {!isInputNode && (
           <div>
-            <label className="block text-sm font-medium text-neutral-300 mb-2">Input Method</label>
-            <div className="grid grid-cols-2 gap-2">
-              {availableWidgets.map((widget) => {
-                const isSelected = widgetType === widget.value;
-                return (
-                  <button
-                    key={widget.value}
-                    onClick={() => updateNodeData(nodeId, { widgetType: widget.value })}
-                    className={`
-                      flex items-center gap-2 px-3 py-2 rounded-lg text-sm transition-all
-                      ${isSelected 
-                        ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30' 
-                        : 'bg-neutral-800/50 text-neutral-400 border border-neutral-700/50 hover:text-white'
-                      }
-                    `}
-                  >
-                    <widget.icon className="w-4 h-4" />
-                    {widget.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Value for input nodes */}
-        {isInputNode && (
-          <div>
-            <label className="block text-sm font-medium text-neutral-300 mb-2">Value</label>
-            
-            {/* Boolean toggle */}
-            {dataType === 'boolean' && (
-              <button
-                onClick={() => handleValueChange(!node.data.value)}
-                className={`
-                  w-full px-4 py-3 rounded-lg text-sm font-medium transition-all
-                  ${node.data.value 
-                    ? 'bg-green-500/20 text-green-400 border border-green-500/30' 
-                    : 'bg-neutral-800/50 text-neutral-400 border border-neutral-700/50'
-                  }
-                `}
-              >
-                {node.data.value ? 'True' : 'False'}
-              </button>
-            )}
-            
-            {/* Slider widget */}
-            {dataType === 'number' && widgetType === 'slider' && (
-              <div className="space-y-3">
-                <input
-                  type="range"
-                  value={Number(node.data.value) || 0}
-                  min={node.data.min ?? 0}
-                  max={node.data.max ?? 100}
-                  step={node.data.step ?? 1}
-                  onChange={(e) => handleValueChange(parseFloat(e.target.value))}
-                  className="w-full h-2 bg-neutral-700 rounded-lg appearance-none cursor-pointer"
-                />
-                <div className="flex justify-between items-center">
-                  <span className="text-xs text-neutral-500">{node.data.min ?? 0}</span>
-                  <span className="text-sm font-mono text-purple-400">{String(node.data.value ?? 0)}</span>
-                  <span className="text-xs text-neutral-500">{node.data.max ?? 100}</span>
-                </div>
-                
-                {/* Slider range config */}
-                <div className="grid grid-cols-3 gap-2 pt-2 border-t border-neutral-800/50">
-                  <div>
-                    <label className="block text-xs text-neutral-500 mb-1">Min</label>
-                    <input
-                      type="number"
-                      value={node.data.min ?? 0}
-                      onChange={(e) => updateNodeData(nodeId, { min: parseFloat(e.target.value) || 0 })}
-                      className="w-full px-2 py-1 bg-neutral-800 border border-neutral-700 rounded text-white text-xs focus:outline-none focus:border-purple-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-neutral-500 mb-1">Max</label>
-                    <input
-                      type="number"
-                      value={node.data.max ?? 100}
-                      onChange={(e) => updateNodeData(nodeId, { max: parseFloat(e.target.value) || 100 })}
-                      className="w-full px-2 py-1 bg-neutral-800 border border-neutral-700 rounded text-white text-xs focus:outline-none focus:border-purple-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-neutral-500 mb-1">Step</label>
-                    <input
-                      type="number"
-                      value={node.data.step ?? 1}
-                      onChange={(e) => updateNodeData(nodeId, { step: parseFloat(e.target.value) || 1 })}
-                      className="w-full px-2 py-1 bg-neutral-800 border border-neutral-700 rounded text-white text-xs focus:outline-none focus:border-purple-500"
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-            
-            {/* Number input */}
-            {dataType === 'number' && widgetType !== 'slider' && (
-              <input
-                type="number"
-                value={node.data.value as number ?? ''}
-                onChange={(e) => handleValueChange(parseFloat(e.target.value) || 0)}
-                className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-sm focus:outline-none focus:border-purple-500"
-                placeholder="0"
-              />
-            )}
-            
-            {/* Text input */}
-            {dataType === 'string' && widgetType === 'text' && (
-              <input
-                type="text"
-                value={node.data.value as string ?? ''}
-                onChange={(e) => handleValueChange(e.target.value)}
-                className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-sm focus:outline-none focus:border-purple-500"
-                placeholder="Enter value..."
-              />
-            )}
-            
-            {/* Textarea */}
-            {dataType === 'string' && widgetType === 'textarea' && (
-              <textarea
-                value={node.data.value as string ?? ''}
-                onChange={(e) => handleValueChange(e.target.value)}
-                className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-sm focus:outline-none focus:border-purple-500 resize-none"
-                rows={4}
-                placeholder="Enter text..."
-              />
-            )}
-            
-            {/* Select options */}
-            {dataType === 'string' && widgetType === 'select' && (
-              <div className="space-y-3">
-                <select
-                  value={String(node.data.value ?? '')}
-                  onChange={(e) => handleValueChange(e.target.value)}
-                  className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-sm focus:outline-none focus:border-purple-500"
-                >
-                  {(node.data.options || []).map((opt) => (
-                    <option key={opt} value={opt}>{opt}</option>
-                  ))}
-                </select>
-                
-                <div>
-                  <label className="block text-xs text-neutral-500 mb-1">Options (one per line)</label>
-                  <textarea
-                    value={(node.data.options || []).join('\n')}
-                    onChange={(e) => updateNodeData(nodeId, { 
-                      options: e.target.value.split('\n').filter(Boolean) 
-                    })}
-                    className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-xs font-mono focus:outline-none focus:border-purple-500 resize-none"
-                    rows={3}
-                    placeholder="Option 1&#10;Option 2&#10;Option 3"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Description */}
-        {isInputNode && (
-          <div>
-            <label className="block text-sm font-medium text-neutral-300 mb-2">Description</label>
+            <label className="block text-sm font-medium text-neutral-300 mb-2">Label</label>
             <input
               type="text"
-              value={node.data.description || ''}
-              onChange={(e) => updateNodeData(nodeId, { description: e.target.value })}
+              value={node.data.label || ''}
+              onChange={(e) => updateNodeData(nodeId, { label: e.target.value })}
               className="w-full px-3 py-2 bg-neutral-800 border border-neutral-700 rounded-lg text-white text-sm focus:outline-none focus:border-purple-500"
-              placeholder="Optional description..."
+              placeholder="Enter node label..."
             />
+          </div>
+        )}
+
+        {/* The value on the canvas, then the field definition */}
+        {field && (
+          <div>
+            <label className="block text-sm font-medium text-neutral-300 mb-2">Value on the canvas</label>
+            <FieldWidget type={field.type} value={node.data.value ?? fieldDefault(field)} ariaLabel={fieldLabel(field)} onChange={(value) => updateNodeData(nodeId, { value })} />
+            <p className="mt-2 text-xs text-neutral-500">
+              Editor runs use this value. Forms, the CLI and the API start from the field's default.
+              {node.data.value !== undefined && (
+                <button className="ml-2 text-neutral-300 hover:text-white" onClick={() => updateNodeData(nodeId, { value: undefined })}>Reset to default</button>
+              )}
+            </p>
+            <InputFieldEditor node={{ id: node.id, type: node.type, data: node.data }} onChange={(patch) => updateNodeData(nodeId, patch)} />
           </div>
         )}
 

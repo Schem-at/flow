@@ -1,12 +1,11 @@
 import { uuid } from '../../lib/uuid';
 /**
- * Editor Toolbar - Node palette, subflows, and actions
+ * Editor Toolbar - Node palette and actions
  */
 
 import { useCallback, useState } from 'react';
 import {
   Zap,
-  FormInput,
   Hash,
   Type,
   ToggleLeft,
@@ -35,6 +34,7 @@ import {
   FileArchive,
 } from 'lucide-react';
 import { useFlowStore, type FlowNode } from '../../store/flowStore';
+import { newInputNodeData, type NewInputKind } from '../../lib/inputFields';
 import { ModuleBrowser } from './ModuleBrowser';
 import { features } from '../../config/features';
 import { DEFAULT_BLOCK_SOURCE, DEFAULT_BLOCK_CONTRACT, contractToIO } from '../../lib/block/io-compat';
@@ -51,7 +51,8 @@ interface NodeTemplate {
   bg: string;
   border: string;
   defaultValue?: unknown;
-  dataType?: 'number' | 'string' | 'boolean';
+  /** Input nodes: the kind of field the node starts with. */
+  inputKind?: NewInputKind;
   config?: Record<string, unknown>;
   /** Extra top-level node fields (e.g. zIndex for backdrops). */
   nodeProps?: Record<string, unknown>;
@@ -101,7 +102,6 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
   {
     name: 'Inputs',
     nodes: [
-      { type: 'form', label: 'Form', Icon: FormInput, description: 'Build a custom form and its input API', color: 'text-brand-300', bg: 'bg-brand-500/10', border: 'border-brand-500/20', config: { fields: [], bundle: { enabled: true, name: 'values' } } },
       {
         type: 'input',
         label: 'Number',
@@ -110,9 +110,7 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         color: 'text-purple-400',
         bg: 'bg-purple-500/10',
         border: 'border-purple-500/20',
-        dataType: 'number',
-        defaultValue: 0,
-        config: { widgetType: 'number' },
+        inputKind: 'number',
       },
       {
         type: 'input',
@@ -122,9 +120,7 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         color: 'text-purple-400',
         bg: 'bg-purple-500/10',
         border: 'border-purple-500/20',
-        dataType: 'string',
-        defaultValue: '',
-        config: { widgetType: 'text' },
+        inputKind: 'string',
       },
       {
         type: 'input',
@@ -134,12 +130,11 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         color: 'text-purple-400',
         bg: 'bg-purple-500/10',
         border: 'border-purple-500/20',
-        dataType: 'boolean',
-        defaultValue: false,
-        config: { widgetType: 'boolean' },
+        inputKind: 'boolean',
       },
       {
         type: 'file_input',
+        inputKind: 'file',
         label: 'File',
         Icon: Upload,
         description: 'Load file (schematic, image, CSV, etc.)',
@@ -385,12 +380,9 @@ export function Toolbar() {
       id,
       type: template.type,
       position: { x: 100 + Math.random() * 100, y: 100 + Math.random() * 100 },
-      data: {
-        label: template.label,
-        value: template.defaultValue,
-        dataType: template.dataType,
-        ...template.config
-      },
+      data: template.inputKind
+        ? newInputNodeData(template.inputKind, useFlowStore.getState().nodes)
+        : { label: template.label, value: template.defaultValue, ...template.config },
       ...template.nodeProps,
     };
     addNode(newNode);
@@ -400,12 +392,12 @@ export function Toolbar() {
     event.dataTransfer.setData('application/reactflow', nodeType);
 
     if (template) {
-      event.dataTransfer.setData('application/reactflow-data', JSON.stringify({
-        label: template.label,
-        value: template.defaultValue,
-        dataType: template.dataType,
-        ...template.config
-      }));
+      // An input's field is built on drop, when the names in use are known.
+      event.dataTransfer.setData('application/reactflow-data', JSON.stringify(
+        template.inputKind
+          ? { inputKind: template.inputKind }
+          : { label: template.label, value: template.defaultValue, ...template.config }
+      ));
       if (template.nodeProps) {
         event.dataTransfer.setData(
           'application/reactflow-nodeprops',

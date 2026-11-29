@@ -5,9 +5,7 @@
  * in the client.
  */
 import { compileFlow } from '../compile/flow-compiler.js';
-import { expandFormNodes } from '../compile/form.js';
-import { inputFieldType, toolFieldPresentation } from './fields.js';
-import { TOOL_INPUT_TYPES, inputName } from './input-contract.js';
+import { FIELD_NAME_RE, isFieldNode } from '../interface/index.js';
 import { toolOutputPorts } from './outputs.js';
 
 export const TOOL_RUNTIMES = ['any', 'server', 'browser'] as const;
@@ -41,8 +39,6 @@ export interface LintToolOptions {
   typecheck?: (source: string, node: { id: string; data?: Record<string, any> }) => CodeDiagnostic[];
 }
 
-const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
 export function toolRuntime(graph: { metadata?: any }): ToolRuntime {
   const runtime = graph?.metadata?.tool?.runtime;
   return (TOOL_RUNTIMES as readonly string[]).includes(runtime) ? runtime : 'any';
@@ -75,28 +71,29 @@ export function lintTool(graph: any, options: LintToolOptions = {}): ToolLintIss
     add({ severity: 'error', code: 'runtime_invalid', message: `Runtime must be one of: ${TOOL_RUNTIMES.join(', ')}.` });
 
   // ── inputs ──
-  let expanded = nodes;
-  try { expanded = expandFormNodes({ nodes: nodes.map(n => ({ ...n, type: n.type ?? 'unknown', data: n.data ?? {} })), edges }).nodes; } catch { /* reported by compile below */ }
   const seen = new Map<string, string>();
-  for (const node of expanded) {
-    if (!TOOL_INPUT_TYPES.has(node.type) || node.data?.isConstant) continue;
-    const data = node.data ?? {};
-    const name = inputName(node);
-    const label = data.toolField?.label ?? data.label ?? node.id;
-    if (!data.inputName && !data.label) {
-      add({ severity: 'error', code: 'input_name_missing', nodeId: node.id, message: `Input “${label}” needs a stable API name.` });
-    } else if (!NAME_RE.test(name)) {
+  for (const node of nodes) {
+    if (!isFieldNode(node) || node.data?.isConstant) continue;
+    const field = node.data?.field;
+    if (!field || typeof field.name !== 'string' || !field.type) {
+      add({ severity: 'error', code: 'input_field_missing', nodeId: node.id, message: `Input node “${node.id}” has no field definition.` });
+      continue;
+    }
+    const name: string = field.name;
+    const label: string = field.label ?? name;
+    if (!name) {
+      add({ severity: 'error', code: 'input_name_missing', nodeId: node.id, message: `Input “${label || node.id}” needs a stable API name.` });
+    } else if (!FIELD_NAME_RE.test(name)) {
       add({ severity: 'error', code: 'input_name_invalid', nodeId: node.id, input: name, message: `Input name “${name}” must be letters, digits and underscores (for example block_size).` });
     } else if (seen.has(name)) {
       add({ severity: 'error', code: 'input_name_duplicate', nodeId: node.id, input: name, message: `Two inputs are named “${name}”. Input names must be unique.` });
     }
     seen.set(name, node.id);
-    const kind = inputFieldType(node).kind;
+    const kind = field.type.kind;
     if (!REMOTE_INPUT_KINDS.has(kind))
       add({ severity: 'error', code: 'input_kind_unsupported', nodeId: node.id, input: name, message: `Input “${label}” has type ${kind}, which callers cannot supply. Use text, number, boolean, select, block, file or palette.` });
-    const presentation = toolFieldPresentation(node);
-    if (!presentation.label) add({ severity: 'warning', code: 'input_label_missing', nodeId: node.id, input: name, message: `Give input “${name}” a human-readable label.` });
-    if (!presentation.help) add({ severity: 'warning', code: 'input_description_missing', nodeId: node.id, input: name, message: `Describe input “${name}” so callers know what it does.` });
+    if (!field.label) add({ severity: 'warning', code: 'input_label_missing', nodeId: node.id, input: name, message: `Give input “${name}” a human-readable label.` });
+    if (!field.description) add({ severity: 'warning', code: 'input_description_missing', nodeId: node.id, input: name, message: `Describe input “${name}” so callers know what it does.` });
   }
 
   // ── outputs ──
@@ -104,7 +101,7 @@ export function lintTool(graph: any, options: LintToolOptions = {}): ToolLintIss
     add({ severity: 'error', code: 'output_missing', message: 'Connect at least one output node.' });
 
   // ── compile ──
-  try { compileFlow({ nodes, edges }); }
+  try { compileFlow({ nodes, edges, interface: graph?.interface }); }
   catch (error) { add({ severity: 'error', code: 'compile_failed', message: (error as Error).message }); }
 
   // ── code ──

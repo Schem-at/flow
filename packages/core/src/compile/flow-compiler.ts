@@ -1,5 +1,4 @@
-import { getToolInputContract, inputName, inputDefault } from '../tools/input-contract.js';
-import { inputFieldType } from '../tools/fields.js';
+import { fieldDefault, fieldOf, objectSections, sectionObjectType, type FlowSection } from '../interface/index.js';
 /**
  * Flow folding — compile an entire flow graph into ONE v2 block.
  *
@@ -17,8 +16,6 @@ import { inputFieldType } from '../tools/fields.js';
  */
 
 import { stripTypes, positionalInputNames, isSimpleScriptSource, extractScriptContract } from './index.js';
-import { expandFormNodes } from './form.js';
-import { lowerSubflowNodes, migrateLegacyNodeTypes } from './migrate.js';
 import { contractToTypeScript } from './codegen.js';
 import type { BlockContract, FlowType } from '../types/flow-type.js';
 import { defaultValueForType } from '../types/flow-type.js';
@@ -68,6 +65,10 @@ interface FlowEdgeLike {
 export interface FlowLike {
   nodes: FlowNodeLike[];
   edges: FlowEdgeLike[];
+  /** The flow's interface (sections, order). See `interface/`. */
+  interface?: unknown;
+  /** Document format (3). Checked where documents are loaded, not here. */
+  format?: number;
 }
 
 export interface CompiledFlow {
@@ -91,7 +92,21 @@ export interface CompiledFlow {
 
 /** Derive the FlowType of an input node from its widget configuration. */
 function inputNodeFlowType(node: FlowNodeLike): FlowType {
-  return inputFieldType(node);
+  return fieldOf(node).type;
+}
+
+/** The value an input node contributes when the caller supplies none. */
+function inputNodeDefault(node: FlowNodeLike): unknown {
+  const field = fieldOf(node);
+  // A constant is its canvas value; an exposed input starts from its default.
+  return node.data.isConstant && node.data.value !== undefined ? node.data.value : fieldDefault(field);
+}
+
+/** Sections whose object port is actually wired in this graph. */
+function wiredObjectSections(flow: FlowLike): FlowSection[] {
+  if (!flow.interface) return [];
+  const sources = new Set(flow.edges.map((e) => e.source));
+  return objectSections(flow).filter((s) => sources.has(s.id));
 }
 
 const INPUT_TYPES = new Set(['input', 'file_input']);
@@ -181,7 +196,6 @@ function hashString(text: string): string {
 }
 
 function hashFlowInternal(flow: FlowLike, ignoreInputValues: boolean): string {
-  flow = lowerSubflowNodes(expandFormNodes(migrateLegacyNodeTypes(flow)));
   const relevant = {
     nodes: [...flow.nodes]
       .map((n) => ({
@@ -193,9 +207,7 @@ function hashFlowInternal(flow: FlowLike, ignoreInputValues: boolean): string {
             ? null
             : (n.data.value ?? null),
         label: n.data.label ?? null,
-        inputName: n.data.inputName,
-        fieldType: n.data.fieldType,
-        toolField: n.data.toolField,
+        field: n.data.field ?? null,
         isConstant: n.data.isConstant,
         contract: n.data.contract ?? null,
         passthrough: n.data.passthrough ?? false,
@@ -256,6 +268,8 @@ function hashFlowInternal(flow: FlowLike, ignoreInputValues: boolean): string {
     edges: [...flow.edges]
       .map((e) => `${e.source}:${e.sourceHandle ?? ''}>${e.target}:${e.targetHandle ?? ''}`)
       .sort(),
+    // A section whose object port is wired is a source: its membership shapes the emitted object.
+    sections: wiredObjectSections(flow).map((s) => ({ id: s.id, items: s.items.map((r) => r.field) })),
   };
   return hashString(JSON.stringify(relevant));
 }
@@ -357,7 +371,6 @@ export interface TracedResult {
 }
 
 export function compileFlow(flow: FlowLike, options?: CompileFlowOptions): CompiledFlow {
-  flow = lowerSubflowNodes(expandFormNodes(migrateLegacyNodeTypes(flow)));
   return compileGraph(flow, { trace: options?.trace, memo: options?.memo });
 }
 
@@ -588,13 +601,27 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   }
   const inputVar = new Map<string, string>(); // input node id → local var
   const flowInputs: Record<string, unknown> = {};
-  const inputContract = getToolInputContract({ nodes: inputNodes });
-  const inputFields = new Map(inputContract.fields.map(field => [field.node.id, field]));
+  const inputNameOwner = new Map<string, string>();
   for (const node of inputNodes) {
-    const name = inputFields.get(node.id)?.name ?? inputName(node);
+    const name = fieldOf(node).name;
     inputVar.set(node.id, `__in_${sanitizeId(node.id, used)}`);
-    if (!node.data.isConstant) flowInputs[name] = inputDefault(node);
+    if (!node.data.isConstant) {
+      const other = inputNameOwner.get(name);
+      if (other !== undefined) {
+        throw new FlowCompileError(`Duplicate input name "${name}" on nodes "${other}" and "${node.id}". Input names must be unique.`);
+      }
+      inputNameOwner.set(name, node.id);
+      flowInputs[name] = inputNodeDefault(node);
+    }
     (node as FlowNodeLike & { __flowInputName?: string }).__flowInputName = name;
+  }
+  // Sections with a wired object port are synthetic sources: one object built
+  // from their member inputs. They exist only at the top level.
+  const sectionById = new Map<string, FlowSection>();
+  const sectionVar = new Map<string, string>();
+  for (const section of wiredObjectSections(flow)) {
+    sectionById.set(section.id, section);
+    sectionVar.set(section.id, `__sec_${sanitizeId(section.id, used)}`);
   }
 
   /**
@@ -623,7 +650,11 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
 
   /** FlowType of the value flowing out of `sourceId.sourceHandle`. */
   const sourceType = (sourceId: string, rawHandle: string | null | undefined): FlowType => {
+    const directSection = sectionById.get(sourceId);
+    if (directSection) return sectionObjectType(flow, directSection);
     const resolved = resolveThroughViewers(sourceId, rawHandle);
+    const viaSection = resolved ? sectionById.get(resolved.node) : undefined;
+    if (viaSection) return sectionObjectType(flow, viaSection);
     const real = resolved?.node;
     const sourceHandle = resolved?.handle;
     const node = real ? nodes.get(real) : undefined;
@@ -696,9 +727,11 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
 
   /** Expression that yields the value flowing out of `sourceId.sourceHandle`. */
   const sourceExpression = (sourceId: string, rawHandle: string | null | undefined): string => {
+    if (sectionVar.has(sourceId)) return sectionVar.get(sourceId)!;
     const resolved = resolveThroughViewers(sourceId, rawHandle);
     if (!resolved) throw new FlowCompileError(`Viewer chain from "${sourceId}" has no producer`);
     const real = resolved.node;
+    if (sectionVar.has(real)) return sectionVar.get(real)!;
     const sourceHandle = resolved.handle;
     const node = nodes.get(real);
     if (!node) throw new FlowCompileError(`Edge references unknown node "${real}"`);
@@ -938,9 +971,16 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   for (const node of inputNodes) {
     const name = (node as FlowNodeLike & { __flowInputName?: string }).__flowInputName!;
     lines.push(
-      `  const ${inputVar.get(node.id)} = ${node.data.isConstant ? literal(inputDefault(node)) : `inputs[${literal(name)}] !== undefined ? inputs[${literal(name)}] : ${literal(inputDefault(node))}`};`
+      `  const ${inputVar.get(node.id)} = ${node.data.isConstant ? literal(inputNodeDefault(node)) : `inputs[${literal(name)}] !== undefined ? inputs[${literal(name)}] : ${literal(inputNodeDefault(node))}`};`
     );
     traceLiteral(node.id, inputVar.get(node.id)!);
+  }
+  for (const [sectionId, section] of sectionById) {
+    const entries = section.items
+      .map((ref) => nodes.get(ref.field))
+      .filter((node): node is FlowNodeLike => !!node && inputVar.has(node.id))
+      .map((node) => `${literal(fieldOf(node).name)}: ${inputVar.get(node.id)}`);
+    lines.push(`  const ${sectionVar.get(sectionId)} = { ${entries.join(', ')} };`);
   }
   // Constants and bundled assets are baked OUTSIDE generate() but are in scope
   // here; record their (cheap) values into the trace so the canvas shows them.

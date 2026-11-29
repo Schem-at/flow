@@ -54,14 +54,6 @@ export {
   type UngroupResult,
 } from './group.js';
 
-export {
-  migrateFlowToV2,
-  migrateLegacyNodeTypes,
-  LEGACY_NODE_TYPES,
-  lowerSubflowNodes,
-  type MigrateOptions,
-} from './migrate.js';
-
 export { contractToTypeScript, composeBlockSource } from './codegen.js';
 
 export class BlockCompileError extends Error {

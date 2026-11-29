@@ -1,4 +1,4 @@
-import { getToolInputContract, inputName, inputDefault } from '@flow/core';
+import { fromStoredFlow } from '../lib/storedFlow';
 import { useAuth } from '../hooks/useAuth';
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useParams, useSearchParams, Link } from 'react-router-dom';
@@ -11,7 +11,7 @@ import Markdown from 'react-markdown';
 import { Navbar } from './layout/Navbar';
 import { useLocalExecutor } from '../hooks/useLocalExecutor';
 import type { CompiledFlow, FlowLike } from '@flow/core';
-import { compileFlow, validateToolInputs, hashFlow } from '@flow/core';
+import { compileFlow, validateInputs, hashFlow, getFlowContract, type ContractField, type FlowContract } from '@flow/core';
 import { EXAMPLE_FLOWS } from '../lib/exampleFlows';
 import { hydrateModuleToGroup, type ModuleResolvePayload } from '../lib/moduleHydrate';
 import {
@@ -22,7 +22,6 @@ import {
   type EmbedContext,
 } from '../lib/embedContext';
 import { GeneratedToolForm } from './GeneratedToolForm';
-import { inputFieldType } from '@flow/core';
 import { ToolOutput } from './blocks/NativeViewers';
 import { ToolComments } from './ToolComments';
 import { toolApi } from '../lib/toolApi';
@@ -105,6 +104,8 @@ interface FlowNode {
   type: string;
   data: {
     label?: string;
+    /** Input nodes: the field the node declares. */
+    field?: { name: string };
     value?: unknown;
     code?: string;
     dataType?: string;
@@ -130,6 +131,9 @@ interface FlowData {
   jsonContent: {
     nodes: FlowNode[];
     edges: { id: string; source: string; target: string; sourceHandle?: string; targetHandle?: string }[];
+    /** Sections and order of the inputs and outputs. */
+    interface?: unknown;
+    format?: number;
   };
   canEdit: boolean;
   owner?: { username: string; avatar: string } | null;
@@ -141,22 +145,9 @@ interface FlowData {
  * `FlowData` shape the runner gets back from `/api/flows/:id` (which nests the
  * graph under `jsonContent`). Examples are ephemeral: no owner, not editable,
  * and carry no backend id — they're identified by their `example-*` id.
- *
- * Example `input` nodes store their widget config INLINE on `data`
- * (dataType / widgetType / min / max / step / options) rather than under
- * `data.config`. We project those into `config` so the existing input renderer
- * + `getInputDefault` pick them up unchanged.
  */
 function exampleToFlowData(example: (typeof EXAMPLE_FLOWS)[number]): FlowData {
-  const nodes = (example.nodes as unknown as FlowNode[]).map((node) => {
-    if (node.type !== 'input') return node;
-    const d = node.data as Record<string, unknown>;
-    const config: Record<string, unknown> = { ...(node.data.config ?? {}) };
-    for (const key of ['min', 'max', 'step', 'options', 'description', 'default']) {
-      if (d[key] !== undefined && config[key] === undefined) config[key] = d[key];
-    }
-    return { ...node, data: { ...node.data, config } };
-  });
+  const doc = example as { interface?: unknown; format?: number };
   return {
     id: example.id,
     name: example.name,
@@ -164,18 +155,17 @@ function exampleToFlowData(example: (typeof EXAMPLE_FLOWS)[number]): FlowData {
     visibility: 'public',
     metadata: example.metadata as { description?: string } | undefined,
     jsonContent: {
-      nodes,
+      nodes: example.nodes as unknown as FlowNode[],
       edges: example.edges as FlowData['jsonContent']['edges'],
+      interface: doc.interface,
+      format: doc.format,
     },
     canEdit: false,
     owner: null,
   };
 }
 
-function getInputDefault(node: FlowNode): unknown {
-  return inputDefault(node);
-}
-
+const NO_FIELDS: ContractField[] = [];
 
 interface FlowRunnerProps {
   /** Chromeless embed mode: no Navbar / Edit link, suitable for an <iframe>. */
@@ -263,39 +253,29 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
   const flowId = example ? example.id : officialTool ?? urlFlowId;
 
   const history = useQuery({queryKey:['tool-history',flowId],queryFn:()=>toolApi<{runs:{id:string;input:Record<string,unknown>;created_at:string}[]}>(`tools/runs?tool=${encodeURIComponent(flowId!)}`),enabled:!!flowId && !example && isAuthenticated});
-  const { inputNodes, edges } = useMemo(() => {
-    if (!data?.jsonContent) return { inputNodes: [], edges: [] };
-    const nodes = data.jsonContent.nodes;
-    // Form nodes expand into one synthetic `input` per field so the run panel
-    // lists each field. (The fold path stays on RAW nodes/edges below; compileFlow
-    // expands forms itself.) Synthetic inputs carry inline widget config, so we
-    // project it into `config` the same way exampleToFlowData does.
-    const expandedInputs = (getToolInputContract({ nodes, edges: data.jsonContent.edges }).nodes as unknown as FlowNode[])
-      .map((node) => {
-        const d = node.data as Record<string, unknown>;
-        if (d.config || ['min', 'max', 'step', 'options'].every((k) => d[k] === undefined)) return node;
-        const config: Record<string, unknown> = { ...(node.data.config ?? {}) };
-        for (const key of ['min', 'max', 'step', 'options', 'description', 'default']) {
-          if (d[key] !== undefined && config[key] === undefined) config[key] = d[key];
-        }
-        return { ...node, data: { ...node.data, config } };
-      });
-    return {
-      inputNodes: expandedInputs,
-      edges: data.jsonContent.edges,
-    };
+  // The contract is the one description of what this tool asks for: the form,
+  // the defaults and validation all come from it.
+  const { contract, contractError, edges, flowInterface } = useMemo(() => {
+    const graph = data?.jsonContent ? fromStoredFlow(data.jsonContent, data.metadata as Record<string, unknown> | undefined) : undefined;
+    if (!graph) return { contract: null as FlowContract | null, contractError: null as string | null, edges: [] as FlowData['jsonContent']['edges'], flowInterface: undefined as unknown };
+    try {
+      return { contract: getFlowContract(graph) as FlowContract | null, contractError: null as string | null, edges: graph.edges, flowInterface: graph.interface };
+    } catch (err) {
+      return { contract: null as FlowContract | null, contractError: (err as Error).message as string | null, edges: graph.edges, flowInterface: graph.interface };
+    }
   }, [data]);
+  const fields = contract?.fields ?? NO_FIELDS;
 
   const hasExecutable = (data?.jsonContent?.nodes ?? []).some(n => !['frame', 'comment'].includes(n.type));
 
   // Clear node output cache when flow definition changes (code updates, etc.)
   useEffect(() => {
-    setOutputs({}); setError(null);
+    setOutputs({}); setError(contractError);
     runEpochRef.current++;
     queuedRef.current = false;
     if (runningRef.current) void workerClient.cancelExecution();
     runningRef.current = false; setIsRunning(false);
-  }, [data, workerClient]);
+  }, [data, contractError, workerClient]);
 
   useEffect(() => () => {
     runEpochRef.current++;
@@ -306,21 +286,21 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
 
   // Initialize default inputs + restore cached files
   useEffect(() => {
-    if (inputNodes.length === 0) return;
+    if (fields.length === 0) return;
 
     let disposed = false;
     const init = async () => {
       const defaults: Record<string, unknown> = {};
-      for (const n of inputNodes) {
-        const label = inputName(n);
-        if (inputFieldType(n).kind === 'file' && flowId) {
+      for (const field of fields) {
+        const label = field.name;
+        if (field.type.kind === 'file' && flowId) {
           const cached = await getCachedFile(flowId, label);
           if (cached) {
             defaults[label] = cached;
             continue;
           }
         }
-        defaults[label] = getInputDefault(n);
+        defaults[label] = field.default;
       }
       if (!disposed) setInputs(defaults);
     };
@@ -328,19 +308,19 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
     init();
     return () => { disposed = true; };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inputNodes, flowId]);
+  }, [fields, flowId]);
 
   // Auto-bind embed context → inputs by matching name (PART 3a). Runs whenever
   // context arrives (postMessage may land after the initial defaults). Only
   // overrides inputs whose label matches a context key; everything else is left
   // as the user set it.
   useEffect(() => {
-    if (!embed || inputNodes.length === 0) return;
+    if (!embed || fields.length === 0) return;
     const keys = Object.keys(embedCtx);
     if (keys.length === 0) return;
-    const names = inputNodes.map((n) => inputName(n));
+    const names = fields.map((field) => field.name);
     setInputs((prev) => prefillInputsFromContext(prev, embedCtx, names));
-  }, [embed, embedCtx, inputNodes]);
+  }, [embed, embedCtx, fields]);
 
   const prepareFileInput = async (value: unknown): Promise<unknown> => {
     if (value instanceof File) {
@@ -402,12 +382,12 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
       // Hydrate module-ref group nodes (and legacy code-node moduleRefs) before folding.
       const resolvedNodes = data?.jsonContent ? await resolveModuleNodes(data.jsonContent.nodes) : null;
       if (epoch !== runEpochRef.current) return;
-      const resume = resumeAt && resolvedNodes ? resumeTool({ nodes: resolvedNodes, edges } as FlowLike, resumeAt, trace) : null;
-      const folded = getFoldedFlowCached(resume?.graph ?? (resolvedNodes ? ({ nodes: resolvedNodes, edges } as FlowLike) : null), debug);
+      const resume = resumeAt && resolvedNodes ? resumeTool({ nodes: resolvedNodes, edges, interface: flowInterface } as FlowLike, resumeAt, trace) : null;
+      const folded = getFoldedFlowCached(resume?.graph ?? (resolvedNodes ? ({ nodes: resolvedNodes, edges, interface: flowInterface } as FlowLike) : null), debug);
       if (!folded) throw new Error('No graph is available to run.');
       {
         console.log(`[FlowRunner] folded run ${folded.hash}: ${folded.nodeOrder.join(' → ')}`);
-        const rawResult = await executeScript(folded.source, resume?.inputs ?? validateToolInputs({ nodes: resolvedNodes, edges }, preparedInputs), { returnHandles: true, timeout: Math.min(300000, ((data?.metadata as any)?.tool?.timeout ?? 60) * 1000) });
+        const rawResult = await executeScript(folded.source, resume?.inputs ?? validateInputs({ nodes: resolvedNodes ?? [], edges, interface: flowInterface }, preparedInputs), { returnHandles: true, timeout: Math.min(300000, ((data?.metadata as any)?.tool?.timeout ?? 60) * 1000) });
         if (!rawResult.success) {
           throw new Error(rawResult.error?.message || 'Tool execution failed');
         }
@@ -417,7 +397,7 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
         if (flat.__trace) { setTrace(prev => ({...prev, ...flat.__trace as object})); setOutputs(resumeAt ? {...outputs,...flat.__outputs as Record<string,unknown>} : flat.__outputs as Record<string,unknown>); const failures = Object.entries(flat.__trace as Record<string,any>).filter(([,v])=>v.status === "error"); if(failures.length)setError(failures.map(([id,v])=>`${id}: ${v.message}`).join("\n")); }
         else setOutputs(flat);
         if (!resumeAt && !example && isAuthenticated && flowId) {
-          const recorded=Object.fromEntries(inputNodes.filter(n=>inputFieldType(n).kind!=='file').map(n=>[inputName(n),inputs[inputName(n)]]));
+          const recorded=Object.fromEntries(fields.filter(f=>f.type.kind!=='file').map(f=>[f.name,inputs[f.name]]));
           void toolApi('tools/runs','POST',{tool_id:flowId,input:recorded}).then(()=>{setHistoryError('');void history.refetch();}).catch(()=>setHistoryError('Your result is ready, but this run could not be added to history.'));
         }
         return;
@@ -546,10 +526,10 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
 
                 <div className="tool-form-body">
                   {(data.metadata as any)?.examples?.length>0 && <select aria-label="Example inputs" className="w-full rounded border border-white/15 bg-neutral-950 px-2 py-1 text-xs text-neutral-300" value={exampleInputName} onChange={e=>{setExampleInputName(e.target.value);const item=(data.metadata as any).examples.find((x:any)=>x.name===e.target.value);if(item)setInputs(prev=>({...prev,...item.inputs}));}}><option value="">Try example inputs…</option>{(data.metadata as any).examples.map((e:any)=><option key={e.name}>{e.name}</option>)}</select>}
-                  <GeneratedToolForm nodes={inputNodes} values={inputs} disabled={isRunning} onChange={(name, value) => {
+                  {contract && <GeneratedToolForm contract={contract} values={inputs} disabled={isRunning} onChange={(name, value) => {
                     setInput(name, value);
                     if (value instanceof File && flowId) void cacheFile(flowId, name, value);
-                  }} />
+                  }} />}
                 </div>
 
                 {/* Run controls */}
@@ -586,7 +566,7 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
                   </div>
                   <div className="flex items-center justify-between gap-2 text-xs text-neutral-500">
                     <label className="flex items-center gap-2 text-neutral-400"><input type="checkbox" checked={debug} disabled={isRunning} onChange={e=>setDebug(e.target.checked)}/> Inspect node timings</label>
-                    <button className="flex-none hover:text-white" onClick={()=>setInputs(Object.fromEntries(inputNodes.map(n=>[inputName(n),getInputDefault(n)])))}>Reset inputs</button>
+                    <button className="flex-none hover:text-white" onClick={()=>setInputs(Object.fromEntries(fields.map(f=>[f.name,f.default])))}>Reset inputs</button>
                   </div>
                   {isRunning && (
                     <button className="w-full text-xs py-2 text-neutral-300 border border-white/10" onClick={() => {
@@ -634,7 +614,7 @@ export function FlowRunner({ embed = false }: FlowRunnerProps = {}) {
                       ? <details key={name} className="my-4 border-t border-white/10 pt-4"><summary className="mb-3 cursor-pointer text-xs text-neutral-400">{name}</summary>{viewer}</details>
                       : <div key={name} className="mb-6"><h3 className="mb-3 text-xs text-neutral-500">{name}</h3>{viewer}</div>;
                   })}
-                  {debug && Object.entries(trace).map(([id,entry])=><details key={id} className="border-t border-white/10 py-3 text-xs text-neutral-400"><summary className="cursor-pointer">{data.jsonContent.nodes.find(n=>n.id===id)?.data.label ?? id} · {entry.status} · {entry.ms?.toFixed(1)} ms</summary><pre className="my-3 max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(entry.value,null,2)}</pre>{entry.message && <p className="text-red-400">{entry.message}</p>}{data.jsonContent.nodes.some(n=>n.id===id && n.type==='code') && <button disabled={isRunning} className="rounded border border-white/10 px-3 py-2" onClick={()=>handleRun(id)}>Run from here</button>}</details>)}
+                  {debug && Object.entries(trace).map(([id,entry])=><details key={id} className="border-t border-white/10 py-3 text-xs text-neutral-400"><summary className="cursor-pointer">{(n=>n?.data.label ?? n?.data.field?.name ?? id)(data.jsonContent.nodes.find(n=>n.id===id))} · {entry.status} · {entry.ms?.toFixed(1)} ms</summary><pre className="my-3 max-h-48 overflow-auto whitespace-pre-wrap">{JSON.stringify(entry.value,null,2)}</pre>{entry.message && <p className="text-red-400">{entry.message}</p>}{data.jsonContent.nodes.some(n=>n.id===id && n.type==='code') && <button disabled={isRunning} className="rounded border border-white/10 px-3 py-2" onClick={()=>handleRun(id)}>Run from here</button>}</details>)}
                 </div>
               </div>
             </div>

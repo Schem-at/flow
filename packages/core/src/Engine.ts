@@ -16,7 +16,7 @@ import type {
 } from './types/index.js';
 import { defaultInputsForContract } from './types/index.js';
 import { assetNodeValue, isAssetNodeData } from './utils/assets.js';
-import { migrateLegacyNodeTypes } from './compile/migrate.js';
+import { fieldDefault, fieldOf } from './interface/index.js';
 import { SynthaseService, type ContextProviders, type SynthaseOptions } from './services/SynthaseService.js';
 
 export interface EngineOptions {
@@ -137,7 +137,6 @@ export class PolymeraseEngine {
    */
   async executeFlow(flow: FlowData): Promise<FlowExecutionState> {
     this.cancelled = false;
-    flow = migrateLegacyNodeTypes(flow);
     
     // Initialize execution state
     const executionState: FlowExecutionState = {
@@ -289,11 +288,12 @@ export class PolymeraseEngine {
         }
 
         case 'input': {
-          // Input nodes just pass through their value
+          // An input contributes its canvas value, or its default when none is set.
           // Use 'output' as handle name to match the UI edge connections
+          const inputValue = node.data.value !== undefined ? node.data.value : fieldDefault(fieldOf(node));
           result = {
             success: true,
-            result: { output: node.data.value, default: node.data.value },
+            result: { output: inputValue, default: inputValue },
           };
           break;
         }

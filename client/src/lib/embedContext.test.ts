@@ -143,9 +143,9 @@ describe('prefillInputsFromContext (auto-bind by name)', () => {
     expect('schematicId' in next).toBe(false);
   });
 
-  it('respects an explicit inputNames allowlist', () => {
+  it('respects an explicit fieldNames allowlist', () => {
     const next = prefillInputsFromContext({ pageUrl: '', userId: '' }, { pageUrl: 'https://p', user: { id: 'u1' } }, ['pageUrl']);
     expect(next.pageUrl).toBe('https://p');
-    expect(next.userId).toBe(''); // userId not in inputNames → untouched
+    expect(next.userId).toBe(''); // userId not in fieldNames → untouched
   });
 });

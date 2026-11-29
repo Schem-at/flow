@@ -1,4 +1,4 @@
-import { getToolInputContract } from '@flow/core';
+import { getFlowContract, isFieldNode, type FlowContract } from '@flow/core';
 /**
  * tracePlan — the pure, unit-testable core of the live canvas's SINGLE
  * execution engine.
@@ -9,9 +9,8 @@ import { getToolInputContract } from '@flow/core';
  * NON-React, side-effect-free pieces of that path so they can be tested without
  * a worker or a DOM:
  *
- *  1. `collectFlowInputs` — gather flow-level input values keyed by the SAME
- *     name compileFlow derives (`__flowInputName`: `label || id`, de-duped with
- *     a `_2`, `_3`, … suffix). file_input nodes contribute their `fileData`.
+ *  1. `collectFlowInputs` — the inputs an editor run starts from, keyed by
+ *     field name: the canvas value when set, else the field's default.
  *
  *  2. `outputNodeName` / `collectOutputNames` — mirror compileFlow's output-node
  *     naming (`label || 'output'`, same de-dupe) so `__outputs[name]` can be
@@ -20,11 +19,6 @@ import { getToolInputContract } from '@flow/core';
  *  3. `traceEntryToCache` — shape a single `__trace` entry's value into the
  *     `{ …, default }` cache record the viewer / inspect / preview readers
  *     expect (they look for a named handle, then `default`, then the first key).
- *
- *  4. `flowHasSubflowNodes` — detect the one node type compileFlow does NOT
- *     support (`subflow`, which carries an embedded `flowDefinition` run via
- *     `executeSubflow`). The live engine uses this to fall back to the legacy
- *     subflow-aware executor for those (rare) flows instead of regressing them.
  *
  * Keeping these here means the live-run wiring in Editor.tsx is a thin shell
  * over tested logic. See `tracePlan.test.ts`.
@@ -37,25 +31,27 @@ export interface TracePlanNode {
   data: Record<string, unknown>;
 }
 
-/** Input-ish node types whose value feeds the folded flow's `inputs` object. */
-const INPUT_TYPE_RE = /input/;
-/** Schematic inputs are NOT flow inputs (they bind their own source). */
-const SCHEMATIC_RE = /schematic/;
-
-/** True for the unified input/file_input/* nodes compileFlow treats as flow inputs. */
+/** True for the nodes that are fields of the flow (`input`, `file_input`). */
 export function isFlowInputNode(node: TracePlanNode): boolean {
-  const t = node.type ?? '';
-  return INPUT_TYPE_RE.test(t) && !SCHEMATIC_RE.test(t);
+  return isFieldNode(node);
 }
 
 /**
- * Collect flow-level input values keyed exactly as compileFlow's
- * `__flowInputName` derivation: `label || id`, de-duped with `_2`/`_3`/… .
- * file_input nodes contribute their stored `fileData`; everything else its
- * `value`.
+ * The inputs an EDITOR run starts from, keyed by field name: the value on the
+ * canvas (`node.data.value`) when the author has set one, else the field's
+ * default. Published, tool and API runs never see canvas values: they start
+ * from the defaults and the caller's values (`validateInputs`).
+ *
+ * Takes the flow's nodes, or a contract already resolved from them.
  */
-export function collectFlowInputs(nodes: TracePlanNode[]): Record<string, unknown> {
-  return getToolInputContract({ nodes }).defaults;
+export function collectFlowInputs(source: TracePlanNode[] | FlowContract): Record<string, unknown> {
+  const contract = Array.isArray(source) ? getFlowContract({ nodes: source }) : source;
+  const inputs: Record<string, unknown> = {};
+  for (const field of contract.fields) {
+    const canvas = field.node.data?.value;
+    inputs[field.name] = canvas !== undefined ? canvas : field.default;
+  }
+  return inputs;
 }
 
 /** Output nodes, whose value comes from `__outputs[name]`. */
@@ -96,14 +92,4 @@ export function traceValueToCache(value: unknown): Record<string, unknown> {
     return { ...(value as Record<string, unknown>), default: value };
   }
   return { output: value, default: value };
-}
-
-/**
- * True when the flow contains a `subflow` node — the single node type
- * compileFlow does NOT compile (it carries an embedded `flowDefinition` run via
- * the worker's `executeSubflow`). The live engine routes these flows through
- * the legacy subflow-aware executor so they aren't regressed.
- */
-export function flowHasSubflowNodes(nodes: TracePlanNode[]): boolean {
-  return nodes.some((n) => n.type === 'subflow');
 }

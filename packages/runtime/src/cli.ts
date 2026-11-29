@@ -170,7 +170,7 @@ async function main(): Promise<void> {
     if (jsonOut) {
       process.stdout.write(JSON.stringify(info, null, 2) + '\n');
     } else {
-      process.stdout.write(`${info.name} (schema v${info.schemaVersion})\n`);
+      process.stdout.write(`${info.name} (format ${info.format})\n`);
       if (info.description) process.stdout.write(`  ${info.description}\n`);
       process.stdout.write(`  nodes: ${info.nodeCount}, edges: ${info.edgeCount}\n`);
       if (info.inputs.length > 0) {

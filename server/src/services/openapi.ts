@@ -3,8 +3,8 @@
  * Generates OpenAPI 3.0 specs from Polymerase flow definitions
  */
 
-import type { FlowData, NodeData, IODefinition, IOPort } from '@flow/core';
-import { migrateLegacyNodeTypes } from '@flow/core';
+import type { FlowData, FlowType, NodeData, IODefinition, IOPort } from '@flow/core';
+import { getFlowContract } from '@flow/core';
 import type {
   OpenApiSpec,
   OpenApiSchema,
@@ -40,27 +40,37 @@ interface FlowOutput {
 }
 
 /**
- * Extract inputs from a flow definition
- * Looks at input nodes that are not marked as constant
+ * Extract inputs from a flow definition: its contract's fields, in interface
+ * order. Constant inputs are not part of the contract.
  */
 export function extractFlowInputs(flow: FlowData): FlowInput[] {
-  const inputs: FlowInput[] = [];
-  flow = migrateLegacyNodeTypes(flow);
+  return getFlowContract(flow).fields.map(({ name, nodeId, field, type, default: def }) => {
+    const isFile = type.kind === 'file' || type.kind === 'schematic' || type.kind === 'image';
+    return {
+      name,
+      type: openApiTypeName(type),
+      required: Boolean(field.required) || (isFile && def == null),
+      ...(isFile || def == null ? {} : { default: def }),
+      description: field.description ?? (isFile ? 'Base64 encoded file data' : undefined),
+      ...(type.kind === 'number' ? { min: type.min, max: type.max, step: type.step } : {}),
+      ...(type.kind === 'enum' ? { options: type.options.map(String) } : {}),
+      nodeId,
+    };
+  });
+}
 
-  for (const node of flow.nodes) {
-    // Skip nodes that aren't input types
-    if (!isInputNode(node)) continue;
-
-    // Skip constant inputs (not exposed in API)
-    if (node.data.config?.isConstant) continue;
-
-    const input = extractInputFromNode(node);
-    if (input) {
-      inputs.push(input);
-    }
+/** The OpenAPI-facing type name of a field type. */
+function openApiTypeName(type: FlowType): string {
+  switch (type.kind) {
+    case 'number': return type.integer ? 'integer' : 'number';
+    case 'boolean': return 'boolean';
+    case 'string': case 'username': case 'block': case 'enum': return 'string';
+    case 'set': case 'list': case 'vec3': return 'array';
+    case 'file': case 'image': return 'file';
+    case 'schematic': return 'schematic';
+    case 'palette': case 'object': return 'object';
+    default: return 'any';
   }
-
-  return inputs;
 }
 
 /**
@@ -69,7 +79,6 @@ export function extractFlowInputs(flow: FlowData): FlowInput[] {
  */
 export function extractFlowOutputs(flow: FlowData): FlowOutput[] {
   const outputs: FlowOutput[] = [];
-  flow = migrateLegacyNodeTypes(flow);
 
   for (const node of flow.nodes) {
     if (node.type === 'output') {
@@ -103,74 +112,6 @@ export function extractFlowOutputs(flow: FlowData): FlowOutput[] {
   }
 
   return outputs;
-}
-
-/**
- * Check if a node is an input node type
- */
-function isInputNode(node: NodeData): boolean {
-  return node.type === 'input' || node.type === 'file_input';
-}
-
-/**
- * Extract input definition from a node
- */
-function extractInputFromNode(node: NodeData): FlowInput | null {
-  const config = node.data.config || {};
-  const label = node.data.label || node.id;
-
-  switch (node.type) {
-    case 'input': {
-      const type = inferInputType(node);
-      const isFile = type === 'file';
-      const defined = <T>(key: string): T | undefined => config[key] as T | undefined;
-      return {
-        name: label,
-        type: isFile ? 'string' : type,
-        required: isFile
-          ? true
-          : type === 'boolean'
-            ? false
-            : !config.hasOwnProperty('default') && (type === 'any' ? node.data.value === undefined : true),
-        ...(isFile ? {} : { default: type === 'boolean' ? node.data.value ?? false : node.data.value }),
-        description: (config.description as string | undefined) ?? (isFile ? 'Base64 encoded file data' : undefined),
-        ...(type === 'number' ? { min: defined<number>('min'), max: defined<number>('max'), step: defined<number>('step') } : {}),
-        ...(config.options !== undefined ? { options: config.options as string[] } : {}),
-        nodeId: node.id,
-      };
-    }
-
-    case 'file_input':
-      return {
-        name: label,
-        type: 'string',
-        required: true,
-        description: config.description as string || 'Base64 encoded file data',
-        nodeId: node.id,
-      };
-
-    default:
-      return null;
-  }
-}
-
-/**
- * Infer input type from node configuration
- */
-function inferInputType(node: NodeData): string {
-  const config = node.data.config || {};
-  
-  if (config.dataType) return config.dataType as string;
-  if (config.inputType) return config.inputType as string;
-  const declared = (node.data as { dataType?: unknown }).dataType;
-  if (typeof declared === 'string') return declared;
-  
-  const value = node.data.value;
-  if (typeof value === 'number') return 'number';
-  if (typeof value === 'boolean') return 'boolean';
-  if (typeof value === 'string') return 'string';
-  
-  return 'any';
 }
 
 /**

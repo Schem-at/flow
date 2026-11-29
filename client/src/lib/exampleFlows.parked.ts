@@ -110,6 +110,7 @@ const ROM_CONFIG_TYPE = {
 };
 
 export const SHOWCASE_FLOW: FlowData = {
+  format: 3,
   id: 'example-asm-rom-studio',
   name: 'ASM → ROM Studio',
   version: '1.0.0',
@@ -144,7 +145,7 @@ export const SHOWCASE_FLOW: FlowData = {
     // program text that gets assembled → ROM, so the Switch demonstrates a
     // meaningful choice ("which program do we burn?").
     { id: 'prog', type: 'input', position: { x: 0, y: 40 },
-      data: { label: 'fibonacci', value: ASM_ROM_PROGRAM, dataType: 'string', widgetType: 'textarea', description: 'ARPU assembly (case 0)' } },
+      data: { field: { name: 'fibonacci', description: 'ARPU assembly (case 0)', type: { kind: 'string', multiline: true, default: ASM_ROM_PROGRAM } } } },
     { id: 'c-prog-counter', type: 'constant', position: { x: 0, y: 220 },
       data: { label: 'counter loop', dataType: 'string', value: ASM_ROM_COUNTER } },
     { id: 'c-prog-arith', type: 'constant', position: { x: 0, y: 320 },
@@ -321,13 +322,14 @@ LIM R0 255
 PST $1`;
 
 export const CARBON_FLOW: FlowData = {
+  format: 3,
   id: 'example-carbon',
   name: 'Carbon 1.1 ASM → ROM',
   version: '1.0.0',
   createdAt: 0,
   nodes: [
     { id: 'cb-prog', type: 'input', position: { x: 0, y: 40 },
-      data: { label: 'fibonacci', value: CARBON_FIB, dataType: 'string', widgetType: 'textarea', description: 'Carbon assembly (case 0) — the simple validator' } },
+      data: { field: { name: 'fibonacci', description: 'Carbon assembly (case 0) — the simple validator', type: { kind: 'string', multiline: true, default: CARBON_FIB } } } },
     { id: 'cb-counter', type: 'constant', position: { x: 0, y: 300 },
       data: { label: 'counter', dataType: 'string', value: CARBON_COUNTER } },
     { id: 'cb-math', type: 'constant', position: { x: 0, y: 380 },

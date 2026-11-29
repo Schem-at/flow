@@ -4,32 +4,52 @@ import {
   collectFlowInputs,
   collectOutputNames,
   traceValueToCache,
-  flowHasSubflowNodes,
   isFlowInputNode,
   type TracePlanNode,
 } from './tracePlan';
 
+const num = (id: string, name: string, def: number, extra: Record<string, unknown> = {}): TracePlanNode =>
+  ({ id, type: 'input', data: { field: { name, type: { kind: 'number', default: def } }, ...extra } });
+
 describe('tracePlan: collectFlowInputs', () => {
-  it('keys inputs by label, de-duping with _2/_3 like compileFlow', () => {
-    const nodes: TracePlanNode[] = [
-      { id: 'a', type: 'input', data: { label: 'x', value: 1 } },
-      { id: 'b', type: 'input', data: { label: 'x', value: 2 } }, // dup label
-      { id: 'c', type: 'input', data: { value: 9 } }, // no label → id
-    ];
-    expect(collectFlowInputs(nodes)).toEqual({ x: 1, x_2: 2, c: 9 });
+  it('keys inputs by field name and starts from each default', () => {
+    expect(collectFlowInputs([num('a', 'x', 1), num('b', 'y', 2)])).toEqual({ x: 1, y: 2 });
   });
 
-  it('uses fileData for file_input', () => {
+  it('prefers the value on the canvas over the default', () => {
+    const nodes = [num('a', 'x', 1, { value: 40 }), num('b', 'y', 2)];
+    expect(collectFlowInputs(nodes)).toEqual({ x: 40, y: 2 });
+  });
+
+  it('takes a falsy canvas value (0, false, empty text, null) as set; only undefined falls back', () => {
     const nodes: TracePlanNode[] = [
-      { id: 'f', type: 'file_input', data: { label: 'f', fileData: { bytes: 1 }, value: 'ignored' } },
+      num('a', 'zero', 5, { value: 0 }),
+      { id: 'b', type: 'input', data: { field: { name: 'flag', type: { kind: 'boolean', default: true } }, value: false } },
+      { id: 'c', type: 'input', data: { field: { name: 'text', type: { kind: 'string', default: 'hi' } }, value: '' } },
+      { id: 'd', type: 'input', data: { field: { name: 'file', type: { kind: 'file', default: { bytes: 1 } } }, value: null } },
+      num('e', 'unset', 5, { value: undefined }),
     ];
-    const out = collectFlowInputs(nodes);
-    expect(out).toEqual({ f: { bytes: 1 } });
+    expect(collectFlowInputs(nodes)).toEqual({ zero: 0, flag: false, text: '', file: null, unset: 5 });
+  });
+
+  it('leaves constants out: they are baked into the flow, not passed in', () => {
+    expect(collectFlowInputs([num('a', 'x', 1, { isConstant: true, value: 3 }), num('b', 'y', 2)])).toEqual({ y: 2 });
+  });
+
+  it('refuses two fields with one name instead of renaming one', () => {
+    expect(() => collectFlowInputs([num('a', 'x', 1), num('b', 'x', 2)])).toThrow(/Duplicate input name "x"/);
+  });
+
+  it('a file field starts from the file bundled as its default', () => {
+    const nodes: TracePlanNode[] = [
+      { id: 'f', type: 'file_input', data: { field: { name: 'f', type: { kind: 'file', default: { bytes: 1 } } } } },
+    ];
+    expect(collectFlowInputs(nodes)).toEqual({ f: { bytes: 1 } });
   });
 
   it('isFlowInputNode matches input/file_input only', () => {
-    expect(isFlowInputNode({ id: '1', type: 'input', data: {} })).toBe(true);
-    expect(isFlowInputNode({ id: '2', type: 'file_input', data: {} })).toBe(true);
+    expect(isFlowInputNode({ id: '1', type: 'input', data: { field: { name: '_1', type: { kind: 'string' } } } })).toBe(true);
+    expect(isFlowInputNode({ id: '2', type: 'file_input', data: { field: { name: '_2', type: { kind: 'file' } } } })).toBe(true);
     expect(isFlowInputNode({ id: '3', type: 'constant', data: {} })).toBe(false);
     expect(isFlowInputNode({ id: '4', type: 'code', data: {} })).toBe(false);
   });
@@ -65,18 +85,6 @@ describe('tracePlan: traceValueToCache', () => {
   });
 });
 
-describe('tracePlan: flowHasSubflowNodes', () => {
-  it('detects the one type compileFlow cannot compile', () => {
-    expect(flowHasSubflowNodes([{ id: 's', type: 'subflow', data: {} }])).toBe(true);
-    expect(flowHasSubflowNodes([{ id: 'c', type: 'code', data: {} }])).toBe(false);
-  });
-});
-
-/**
- * End-to-end shape check: the names this module derives are exactly the keys
- * compileFlow expects/produces. This is the contract that lets the live engine
- * feed `inputValues` in and read `__outputs` back out correctly.
- */
 describe('tracePlan: name derivation matches compileFlow', () => {
   const ROUTE = `type Inputs = { a: number };
 type Outputs = { sum: number };
@@ -89,7 +97,7 @@ function generate(inputs) { return { sum: inputs.a + 100 }; }
 
   const flow: FlowLike = {
     nodes: [
-      { id: 'in', type: 'input', data: { label: 'base', value: 7 } },
+      { id: 'in', type: 'input', data: { field: { name: 'base', type: { kind: 'number', default: 7 } } } },
       { id: 'add', type: 'code', data: { label: 'Add', code: ROUTE, contract } },
       { id: 'out', type: 'output', data: { label: 'total' } },
     ],

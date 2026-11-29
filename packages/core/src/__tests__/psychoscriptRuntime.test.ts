@@ -72,7 +72,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
         {
           id: 'w',
           type: 'input',
-          data: { label: 'width', value: 6 },
+          data: { field: { name: 'width', type: { kind: 'number', default: 6 } } },
         },
         {
           id: 'n1',
@@ -276,7 +276,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
   it('keeps hashFlowStructure stable across input slider drags while invalidating on code/edge edits', () => {
     const base = {
       nodes: [
-        { id: 'r', type: 'input', data: { label: 'radius', value: 12 } },
+        { id: 'r', type: 'input', data: { field: { name: 'radius', type: { kind: 'number', default: 12 } } } },
         { id: 'c', type: 'code', data: { label: 'Make', code: 'const radius = input.slider("radius", 12); return radius * 2;' } },
         { id: 'o', type: 'output', data: { label: 'out' } },
       ],
@@ -319,8 +319,8 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
 
     const flow = {
       nodes: [
-        { id: 'size', type: 'input', data: { label: 'size', value: 4 } },
-        { id: 'accent', type: 'input', data: { label: 'accent', value: 'gold_block' } },
+        { id: 'size', type: 'input', data: { field: { name: 'size', type: { kind: 'number', default: 4 } } } },
+        { id: 'accent', type: 'input', data: { field: { name: 'accent', type: { kind: 'string', default: 'gold_block' } } } },
         {
           id: 'n1',
           type: 'code',
@@ -524,8 +524,8 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
 
     const flow = {
       nodes: [
-        { id: 'size', type: 'input', data: { label: 'size', value: 4 } },
-        { id: 'label', type: 'input', data: { label: 'label', value: 'v1' } },
+        { id: 'size', type: 'input', data: { field: { name: 'size', type: { kind: 'number', default: 4 } } } },
+        { id: 'label', type: 'input', data: { field: { name: 'label', type: { kind: 'string', default: 'v1' } } } },
         {
           id: 'n1',
           type: 'code',
@@ -683,7 +683,7 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
     // Grid CoW: mutating a memoized upstream Grid via grid.set() must not corrupt cached Grid!
     const gridFlow = {
       nodes: [
-        { id: 'v', type: 'input', data: { label: 'v', value: 10 } },
+        { id: 'v', type: 'input', data: { field: { name: 'v', type: { kind: 'number', default: 10 } } } },
         {
           id: 'g1',
           type: 'code',

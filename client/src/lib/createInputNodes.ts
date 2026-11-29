@@ -7,7 +7,8 @@
 import { uuid } from './uuid';
 import { useFlowStore, type FlowNode } from '../store/flowStore';
 import type { FlowType } from '@flow/core';
-import { defaultValueForType } from '@flow/core';
+import { fieldDefault } from '@flow/core';
+import { fieldFromType, fieldNamesIn } from './inputFields';
 
 const WIDGETABLE_KINDS = ['number', 'string', 'boolean', 'enum', 'block'];
 
@@ -34,26 +35,15 @@ export function createInputNodesForNode(nodeId: string): number {
   if (!missing.length) return 0;
 
   const newEdges = [...edges];
+  const names = fieldNamesIn(nodes);
   missing.forEach(([name, type], index) => {
     const inputId = `input-${nodeId}-${name}-${uuid().slice(0, 8)}`;
-    const value = defaultValueForType(type);
-
-    let dataType: 'number' | 'string' | 'boolean' = 'string';
-    let widgetType = 'text';
-    const extra: Record<string, unknown> = {};
-    if (type.kind === 'number') {
-      dataType = 'number';
-      widgetType = type.widget === 'slider' ? 'slider' : 'number';
-      extra.min = type.min;
-      extra.max = type.max;
-      extra.step = type.step;
-    } else if (type.kind === 'boolean') {
-      dataType = 'boolean';
-      widgetType = 'boolean';
-    } else if (type.kind === 'enum') {
-      widgetType = 'select';
-      extra.options = type.options.map(String);
-    }
+    // The script's declaration seeds the field: its FlowType carries the
+    // default and every constraint (min, max, step, options…). From here on
+    // the node's field is authoritative.
+    const field = fieldFromType(name, type, names);
+    names.push(field.name);
+    const value = fieldDefault(field);
 
     addNode({
       id: inputId,
@@ -62,7 +52,7 @@ export function createInputNodesForNode(nodeId: string): number {
         x: node.position.x - 320,
         y: node.position.y + (index - (missing.length - 1) / 2) * 120,
       },
-      data: { label: name, value, dataType, widgetType, ...extra },
+      data: { field },
     } as FlowNode);
 
     newEdges.push({

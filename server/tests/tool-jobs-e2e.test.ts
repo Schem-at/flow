@@ -31,7 +31,7 @@ afterAll(() => {
 });
 
 const headers = { 'Content-Type': 'application/json', 'X-Tools-Service-Token': TOKEN, 'X-Tools-Owner': 'user:e2e' };
-const tool = async (id: string) => JSON.parse(await readFile(new URL(`../../tools/${id}.json`, import.meta.url), 'utf8'));
+const tool = async (id: string) => JSON.parse(await readFile(new URL(`../../flows/${id}.json`, import.meta.url), 'utf8'));
 const fixture = async (name: string) => ({ base64: (await readFile(new URL(`../../../tests/fixtures/tools/${name}`, import.meta.url))).toString('base64'), filename: name });
 
 async function runJob(graph: any, inputs: Record<string, unknown>, opts: { cancelAfterMs?: number; timeout?: number } = {}) {

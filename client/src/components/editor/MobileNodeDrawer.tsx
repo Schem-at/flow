@@ -11,14 +11,12 @@ import {
   Type, 
   ToggleLeft, 
   Upload,
-  FormInput,
   ArrowRightFromLine,
   Eye,
-  Workflow,
   X,
-  Trash2
 } from 'lucide-react';
-import { useFlowStore, type FlowNode, type SavedSubflow } from '../../store/flowStore';
+import { useFlowStore, type FlowNode } from '../../store/flowStore';
+import { newInputNodeData, type NewInputKind } from '../../lib/inputFields';
 
 interface NodeTemplate {
   type: string;
@@ -28,7 +26,8 @@ interface NodeTemplate {
   color: string;
   bg: string;
   defaultValue?: unknown;
-  dataType?: 'number' | 'string' | 'boolean';
+  /** Input nodes: the kind of field the node starts with. */
+  inputKind?: NewInputKind;
   config?: Record<string, unknown>;
 }
 
@@ -59,7 +58,6 @@ const nodeCategories: { name: string; color: string; nodes: NodeTemplate[] }[] =
     name: 'Inputs',
     color: 'purple',
     nodes: [
-      { type: 'form', label: 'Form', Icon: FormInput, description: 'Custom form and input API', color: 'text-brand-300', bg: 'bg-brand-500/20', config: { fields: [], bundle: { enabled: true, name: 'values' } } },
       {
         type: 'input',
         label: 'Number',
@@ -67,9 +65,7 @@ const nodeCategories: { name: string; color: string; nodes: NodeTemplate[] }[] =
         description: 'Number input',
         color: 'text-purple-400',
         bg: 'bg-purple-500/20',
-        dataType: 'number',
-        defaultValue: 0,
-        config: { widgetType: 'number' },
+        inputKind: 'number',
       },
       {
         type: 'input',
@@ -78,9 +74,7 @@ const nodeCategories: { name: string; color: string; nodes: NodeTemplate[] }[] =
         description: 'Text input',
         color: 'text-purple-400',
         bg: 'bg-purple-500/20',
-        dataType: 'string',
-        defaultValue: '',
-        config: { widgetType: 'text' },
+        inputKind: 'string',
       },
       {
         type: 'input',
@@ -89,12 +83,11 @@ const nodeCategories: { name: string; color: string; nodes: NodeTemplate[] }[] =
         description: 'True/False',
         color: 'text-purple-400',
         bg: 'bg-purple-500/20',
-        dataType: 'boolean',
-        defaultValue: false,
-        config: { widgetType: 'boolean' },
+        inputKind: 'boolean',
       },
       {
         type: 'file_input',
+        inputKind: 'file',
         label: 'File',
         Icon: Upload,
         description: 'Load file',
@@ -127,8 +120,6 @@ interface MobileNodeDrawerProps {
 
 export function MobileNodeDrawer({ isOpen, onClose, onNodeAdded }: MobileNodeDrawerProps) {
   const addNode = useFlowStore((state) => state.addNode);
-  const savedSubflows = useFlowStore((state) => state.savedSubflows);
-  const deleteSubflow = useFlowStore((state) => state.deleteSubflow);
   const [activeCategory, setActiveCategory] = useState(0);
 
   const handleAddNode = useCallback((template: NodeTemplate) => {
@@ -137,37 +128,15 @@ export function MobileNodeDrawer({ isOpen, onClose, onNodeAdded }: MobileNodeDra
       id,
       type: template.type,
       position: { x: 100 + Math.random() * 100, y: 100 + Math.random() * 100 },
-      data: { 
-        label: template.label,
-        value: template.defaultValue,
-        dataType: template.dataType,
-        ...template.config
-      },
+      data: template.inputKind
+        ? newInputNodeData(template.inputKind, useFlowStore.getState().nodes)
+        : { label: template.label, value: template.defaultValue, ...template.config },
     };
     addNode(newNode);
     onNodeAdded?.();
   }, [addNode, onNodeAdded]);
 
-  const handleAddSubflow = useCallback((subflow: SavedSubflow) => {
-    const id = `subflow-${uuid().slice(0, 8)}`;
-    const newNode: FlowNode = {
-      id,
-      type: 'subflow',
-      position: { x: 100 + Math.random() * 100, y: 100 + Math.random() * 100 },
-      data: { 
-        label: subflow.name,
-        flowId: subflow.id,
-        subflowConfig: subflow.config
-      },
-    };
-    addNode(newNode);
-    onNodeAdded?.();
-  }, [addNode, onNodeAdded]);
-
-  // Add subflows as a category if there are any
-  const allCategories = savedSubflows.length > 0 
-    ? [...nodeCategories, { name: 'Subflows', color: 'indigo', nodes: [] as NodeTemplate[] }]
-    : nodeCategories;
+  const allCategories = nodeCategories;
 
   if (!isOpen) return null;
 
@@ -254,36 +223,6 @@ export function MobileNodeDrawer({ isOpen, onClose, onNodeAdded }: MobileNodeDra
                   <div className="text-sm font-medium text-white text-center w-full truncate">{node.label}</div>
                   <div className="text-[10px] text-neutral-500 text-center mt-1 line-clamp-2 w-full">{node.description}</div>
                 </button>
-              ))
-            }
-            
-            {/* Subflows */}
-            {activeCategory === allCategories.length - 1 && savedSubflows.length > 0 && 
-              savedSubflows.map((subflow) => (
-                <div
-                  key={subflow.id}
-                  className="shrink-0 w-32 p-4 rounded-xl border border-white/5 hover:border-white/10 bg-white/5 hover:bg-white/10 transition-all relative group flex flex-col items-center"
-                >
-                  <button
-                    onClick={() => handleAddSubflow(subflow)}
-                    className="w-full flex flex-col items-center"
-                  >
-                    <div className="w-12 h-12 rounded-xl bg-indigo-500/20 flex items-center justify-center mb-3 shadow-lg">
-                      <Workflow className="w-6 h-6 text-indigo-400" />
-                    </div>
-                    <div className="text-sm font-medium text-white text-center w-full truncate">{subflow.name}</div>
-                    <div className="text-[10px] text-neutral-500 text-center mt-1 w-full truncate">{subflow.category}</div>
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteSubflow(subflow.id);
-                    }}
-                    className="absolute top-2 right-2 p-1.5 rounded bg-neutral-900/80 text-neutral-500 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
               ))
             }
           </div>

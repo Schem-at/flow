@@ -3,11 +3,11 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { lintTool, hasLintErrors, TOOL_RUNTIMES, type ToolLintIssue } from './lint.js';
 
-const input = (id: string, data: Record<string, unknown> = {}) => ({ id, type: 'input', data: { label: id, dataType: 'number', value: 1, ...data } });
+const input = (id: string, field: Record<string, unknown> = {}) => ({ id, type: 'input', data: { field: { name: id, label: id, description: 'An input', type: { kind: 'number', default: 1 }, ...field } } });
 const code = (id: string, source = 'function generate() { return { schematic: null }; }') => ({ id, type: 'code', data: { label: id, code: source, contract: { inputs: {}, outputs: { schematic: { kind: 'schematic' } } } } });
 const output = (id = 'out', label = 'schematic') => ({ id, type: 'output', data: { label, dataType: 'schematic' } });
 const graph = (over: Record<string, any> = {}) => ({
-  nodes: [input('width', { inputName: 'width' }), code('build'), output()],
+  nodes: [input('width'), code('build'), output()],
   edges: [{ id: 'e1', source: 'width', sourceHandle: 'output', target: 'build', targetHandle: 'width' }, { id: 'e2', source: 'build', sourceHandle: 'schematic', target: 'out', targetHandle: 'input' }],
   metadata: { tool: { schemaVersion: 1, timeout: 60, runtime: 'any', output: 'schematic' } },
   ...over,
@@ -48,23 +48,23 @@ describe('lintTool', () => {
 
   it('requires stable, unique, identifier-like input names', () => {
     const dup = graph();
-    dup.nodes.push(input('width2', { inputName: 'width' }));
+    dup.nodes.push(input('width2', { name: 'width' }));
     expect(codes(lintTool(dup))).toContain('input_name_duplicate');
 
     const unnamed = graph();
-    unnamed.nodes.push({ id: 'node-17', type: 'input', data: { dataType: 'number', value: 2 } } as any);
+    unnamed.nodes.push(input('node-17', { name: '' }));
     const issues = lintTool(unnamed);
     expect(codes(issues)).toEqual(['input_name_missing']);
     expect(issues.find(i => i.code === 'input_name_missing')?.nodeId).toBe('node-17');
 
     const spaced = graph();
-    spaced.nodes.push(input('Block size', { label: 'Block size' }));
+    spaced.nodes.push(input('Block size'));
     expect(codes(lintTool(spaced))).toEqual(['input_name_invalid']);
   });
 
   it('requires every input to have a kind a remote caller can supply', () => {
     const g = graph();
-    g.nodes.push(input('blob', { inputName: 'blob', dataType: 'object', value: { a: 1 } }));
+    g.nodes.push(input('blob', { type: { kind: 'unknown', default: { a: 1 } } }));
     const issues = lintTool(g);
     expect(codes(issues)).toEqual(['input_kind_unsupported']);
     expect(issues.find(i => i.severity === 'error')?.input).toBe('blob');
@@ -90,7 +90,7 @@ describe('lintTool', () => {
 });
 
 describe('official tool graphs', () => {
-  const dir = join(__dirname, '../../../../tools');
+  const dir = join(__dirname, '../../../../flows');
   const files = [
     ...readdirSync(dir).filter(f => f.endsWith('.json')),
     ...readdirSync(join(dir, 'internal')).filter(f => f.endsWith('.json')).map(f => `internal/${f}`),

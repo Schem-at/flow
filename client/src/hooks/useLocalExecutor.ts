@@ -1,23 +1,9 @@
 import { useEffect, useCallback } from 'react';
 import { formatProgressLog } from '../lib/progressLog';
-import { WorkerClient, type SubflowResult } from '@flow/core/worker';
+import { WorkerClient } from '@flow/core/worker';
 // @ts-ignore - Import worker directly from source
 import Worker from '../../../packages/core/src/worker/browser.worker.ts?worker';
 import { useFlowStore } from '../store/flowStore';
-
-interface SubflowNode {
-  id: string;
-  type: string;
-  data: { code?: string; value?: unknown; label?: string };
-}
-
-interface SubflowEdge {
-  id: string;
-  source: string;
-  target: string;
-  sourceHandle?: string | null;
-  targetHandle?: string | null;
-}
 
 /**
  * ONE worker client per page. Handles (resident WASM schematics) live in the
@@ -90,24 +76,11 @@ export function useLocalExecutor() {
     });
   }, [workerClient]);
 
-  /**
-   * Execute a subflow entirely within the worker.
-   * This keeps WASM objects in memory between nodes, avoiding serialization overhead.
-   */
-  const executeSubflow = useCallback(async (
-    nodes: SubflowNode[],
-    edges: SubflowEdge[],
-    inputs: Record<string, unknown>,
-    outputNodeIds: string[]
-  ): Promise<SubflowResult> => {
-    return workerClient.executeSubflow(nodes, edges, inputs, outputNodeIds, { timeout: 60000 });
-  }, [workerClient]);
-
   /** Resolve a worker data handle (resident schematic) to serialized data. */
   const getData = useCallback(
     (handleId: string) => workerClient.getData(handleId),
     [workerClient]
   );
 
-  return { executeScript, executeSubflow, getData, workerClient };
+  return { executeScript, getData, workerClient };
 }

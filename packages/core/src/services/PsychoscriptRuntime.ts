@@ -606,6 +606,7 @@ function __makeInput(raw) {
     field(name) { return has(name) ? bag[name] : null; },
     image(name) { return has(name) ? bag[name] : null; },
     any(name, def = null) { return has(name) ? bag[name] : def; },
+    object(name, def = {}) { return has(name) && bag[name] && typeof bag[name] === "object" ? bag[name] : def; },
   };
 }
 

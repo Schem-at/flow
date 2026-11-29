@@ -6,6 +6,7 @@
  *   - `input.slider("width", { min: 4, max: 32, default: 10 })`
  *   - `input.number(...)`, `input.text(...)`, `input.toggle(...)`, `input.choice(...)`
  *   - `input.block(...)`, `input.palette(...)`, `input.file(...)`, `input.username(...)`
+ *   - `input.object(...)` (a whole section on one wire)
  *   - `input.build(...)`, `input.grid(...)`, `input.field(...)`, `input.image(...)`, `input.vec3(...)`, `input.any(...)`
  * plus top-level `return` shapes into the canonical `BlockContract` (`FlowType`).
  */
@@ -213,6 +214,10 @@ function flowTypeFromInputCall(method: string, args: any[]): { name: string; typ
           ),
         },
       };
+    case 'object':
+      // A whole section arriving on one wire. Its fields are known from the
+      // section, not from the script, so the port accepts any object.
+      return { name, type: { kind: 'object', fields: {} } };
     case 'palette':
       return {
         name,

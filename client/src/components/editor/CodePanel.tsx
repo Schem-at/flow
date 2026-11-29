@@ -7,10 +7,11 @@ import { useCallback, useEffect, useState, useRef } from 'react';
 import { Zap, Info, ArrowRight, CheckCircle, XCircle, Loader2, Plus, Save, AlertTriangle, ChevronDown, ChevronRight, Copy, Code, Package, Unplug, Pin, PinOff, Upload, Tag, FlaskConical, Maximize2, Minimize2, Play, Square, BookOpen } from 'lucide-react';
 import { useFlowStore, type ExecutionError } from '../../store/flowStore';
 import type { IODefinition, BlockContract, ExecutionResult } from '@flow/core';
-import { defaultInputsForContract } from '@flow/core';
+import { defaultInputsForContract, fieldDefault } from '@flow/core';
+import { fieldFromType, fieldNamesIn } from '../../lib/inputFields';
 import { type ParsedBlock } from '../../lib/block/parser';
 import { validateBlockSource } from '../../lib/block/validateBlock';
-import { describeFlowType } from '../../lib/block/io-compat';
+import { describeFlowType, legacyPortToFlowType } from '../../lib/block/io-compat';
 import InlineWidgetEditor from '../blocks/InlineWidgetEditor';
 import OutputView from '../blocks/OutputView';
 import { useLocalExecutor } from '../../hooks/useLocalExecutor';
@@ -332,6 +333,7 @@ export function CodePanel({ nodeId, onClose, isFullscreen, onToggleFullscreen }:
     const inputEntries = Object.entries(validation.io.inputs);
     const newNodes: Parameters<typeof addNode>[0][] = [];
     const newEdges: typeof edges = [];
+    const names = fieldNamesIn(nodes);
 
     inputEntries.forEach(([key, config], index) => {
       // Skip if already has an input connected
@@ -340,25 +342,12 @@ export function CodePanel({ nodeId, onClose, isFullscreen, onToggleFullscreen }:
       const inputNodeId = `input-${nodeId}-${key}-${Date.now()}-${index}`;
       const yOffset = (index - inputEntries.length / 2) * 100;
 
-      // Determine widget type — the FlowType contract knows the declared
-      // widget (slider vs field, enum dropdown); legacy io is the fallback.
-      const flowType = validation.contract?.inputs[key];
-      let widgetType: 'number' | 'slider' | 'text' | 'boolean' | 'select' = 'text';
-      if (flowType?.kind === 'number') {
-        widgetType = flowType.widget === 'slider' ? 'slider' : 'number';
-      } else if (flowType?.kind === 'boolean') {
-        widgetType = 'boolean';
-      } else if (flowType?.kind === 'enum') {
-        widgetType = 'select';
-      } else if (flowType?.kind === 'string' || flowType?.kind === 'block') {
-        widgetType = 'text';
-      } else if (config.type === 'number') {
-        widgetType = config.options ? 'select' : 'number';
-      } else if (config.type === 'boolean') {
-        widgetType = 'boolean';
-      } else if (config.type === 'string' && config.options) {
-        widgetType = 'select';
-      }
+      // The script's declaration seeds the field (type, default, constraints).
+      // After that the input node's field is authoritative: later edits to the
+      // script do not rewrite it.
+      const field = fieldFromType(key, validation.contract?.inputs[key] ?? legacyPortToFlowType(config), names);
+      names.push(field.name);
+      if (config.description) field.description = config.description;
 
       // Prepare the input node
       newNodes.push({
@@ -368,18 +357,7 @@ export function CodePanel({ nodeId, onClose, isFullscreen, onToggleFullscreen }:
           x: node.position.x - 300,
           y: node.position.y + yOffset,
         },
-        data: {
-          label: key,
-          value: config.default,
-          dataType: config.type as 'number' | 'string' | 'boolean',
-          widgetType,
-          isConstant: false,
-          min: config.min,
-          max: config.max,
-          step: config.step,
-          options: config.options,
-          description: config.description,
-        },
+        data: { field },
       });
 
       // Prepare edge connecting input to code node
@@ -404,13 +382,13 @@ export function CodePanel({ nodeId, onClose, isFullscreen, onToggleFullscreen }:
       // Mark all new input nodes as ready with their default values
       setTimeout(() => {
         newNodes.forEach(n => {
-          setNodeOutput(n.id, { output: n.data.value });
+          setNodeOutput(n.id, { output: n.data.field ? fieldDefault(n.data.field) : undefined });
         });
       }, 50);
 
       console.log(`Created ${newNodes.length} input node(s) from IO schema`);
     }
-  }, [validation.io, validation.contract, node, nodeId, edges, addNode, setEdges, setNodeOutput]);
+  }, [validation.io, validation.contract, node, nodeId, nodes, edges, addNode, setEdges, setNodeOutput]);
 
   // Cleanup debounce on unmount
   useEffect(() => {
@@ -428,72 +406,6 @@ export function CodePanel({ nodeId, onClose, isFullscreen, onToggleFullscreen }:
     const timer = setTimeout(() => validateScript(localCode), 300);
     return () => clearTimeout(timer);
   }, [localCode, validateScript]);
-
-  // ── contract → input-node back-propagation ─────────────────────────────
-  /**
-   * When the contract changes (e.g. a slider's max), update the widgets of
-   * input nodes already connected to those ports: constraints, widget type,
-   * options — and clamp the current value into the new range.
-   */
-  const syncInputNodesWithContract = useCallback((contract: BlockContract) => {
-    for (const [name, flowType] of Object.entries(contract.inputs)) {
-      const edge = edges.find((e) => e.target === nodeId && e.targetHandle === name);
-      if (!edge) continue;
-      const source = nodes.find((n) => n.id === edge.source);
-      if (!source || source.type !== 'input') continue;
-
-      const next: Record<string, unknown> = {};
-      if (flowType.kind === 'number') {
-        next.dataType = 'number';
-        next.widgetType = flowType.widget === 'slider' ? 'slider' : 'number';
-        next.min = flowType.min;
-        next.max = flowType.max;
-        next.step = flowType.step;
-        let value =
-          typeof source.data.value === 'number' ? source.data.value : flowType.default;
-        if (typeof value === 'number') {
-          if (flowType.min !== undefined && value < flowType.min) value = flowType.min;
-          if (flowType.max !== undefined && value > flowType.max) value = flowType.max;
-        }
-        if (value !== source.data.value) next.value = value;
-      } else if (flowType.kind === 'enum') {
-        const options = flowType.options.map(String);
-        next.dataType = 'string';
-        next.widgetType = 'select';
-        next.options = options;
-        if (!options.includes(String(source.data.value))) {
-          next.value = String(flowType.default ?? flowType.options[0]);
-        }
-      } else if (flowType.kind === 'boolean') {
-        next.dataType = 'boolean';
-        next.widgetType = 'boolean';
-      } else if (flowType.kind === 'string' || flowType.kind === 'block') {
-        next.dataType = 'string';
-        next.widgetType = flowType.kind === 'string' && flowType.multiline ? 'textarea' : 'text';
-      } else {
-        continue;
-      }
-
-      const changed = Object.entries(next).some(([key, value]) => {
-        const current = (source.data as Record<string, unknown>)[key];
-        return key === 'options'
-          ? JSON.stringify(current) !== JSON.stringify(value)
-          : current !== value;
-      });
-      if (changed) {
-        updateNodeData(source.id, next);
-        if ('value' in next) {
-          setNodeOutput(source.id, { output: next.value });
-        }
-      }
-    }
-  }, [edges, nodes, nodeId, updateNodeData, setNodeOutput]);
-
-  useEffect(() => {
-    if (validation.contract) {
-      syncInputNodesWithContract(validation.contract);
-    }
-  }, [validation.contract, syncInputNodesWithContract]);
 
   // ── standalone test bench ───────────────────────────────────────────────
   /**

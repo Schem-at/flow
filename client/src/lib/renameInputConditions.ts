@@ -1,21 +1,24 @@
-import { expandFormNodes, getToolInputContract, inputName } from '@flow/core';
+import { isFieldNode } from '@flow/core';
 import type { FlowNode } from '../store/flowStore';
 
-/** API keys may change; graph handles and references to the field remain stable. */
+const fieldName = (node: FlowNode | undefined): string | undefined =>
+  node && isFieldNode(node) && typeof node.data.field?.name === 'string' ? node.data.field.name : undefined;
+
+/**
+ * When a field is renamed, the other fields' conditions (`field.when.field`)
+ * that refer to it follow. Graph handles and node ids do not change.
+ */
 export function renameInputConditions(previous: FlowNode[], next: FlowNode[]): FlowNode[] {
-  let before;
-  try { before = getToolInputContract({ nodes: previous }); } catch { return next; }
-  const expanded = expandFormNodes({ nodes: next as any, edges: [] }).nodes;
+  const before = new Map(previous.map(node => [node.id, fieldName(node)]));
   const renames = new Map<string, string>();
-  for (const field of before.fields) {
-    const updated = expanded.find(n => n.id === field.node.id);
-    if (updated?.data.inputName && inputName(updated) !== field.name) renames.set(field.name, inputName(updated));
+  for (const node of next) {
+    const was = before.get(node.id), now = fieldName(node);
+    if (was && now && was !== now) renames.set(was, now);
   }
   if (!renames.size) return next;
-  const rename = (field: any) => {
-    const when = field.toolField?.when;
-    const name = when && renames.get(when.field);
-    return name ? { ...field, toolField: { ...field.toolField, when: { ...when, field: name } } } : field;
-  };
-  return next.map(node => ({ ...node, data: node.type === 'form' ? { ...node.data, fields: (node.data.fields ?? []).map(rename) } : rename(node.data) }));
+  return next.map(node => {
+    const field = isFieldNode(node) ? node.data.field : undefined;
+    const name = field?.when && renames.get(field.when.field);
+    return field && name ? { ...node, data: { ...node.data, field: { ...field, when: { ...field.when!, field: name } } } } : node;
+  });
 }

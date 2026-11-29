@@ -6,8 +6,8 @@
 import { useCallback, useState, useMemo, useEffect, useRef } from 'react';
 import { formatProgressLog, logTone } from '../../lib/progressLog';
 import { Play, Trash2, Loader2, CheckCircle, XCircle, AlertTriangle, Terminal, Download, Hash, Type, List } from 'lucide-react';
-import { useFlowStore, type FlowNode } from '../../store/flowStore';
-import type { IODefinition, IOPort } from '@flow/core';
+import { useFlowStore, canvasValue, type FlowNode } from '../../store/flowStore';
+import { isFieldNode, type IODefinition, type IOPort } from '@flow/core';
 import { WorkerClient } from '@flow/core/worker';
 import { parseExecutionError } from '../../lib/utils';
 // @ts-ignore - Import worker directly from source
@@ -84,10 +84,7 @@ export function ExecutionPanel({ workerClient }: ExecutionPanelProps) {
 
   // Get input nodes (non-constant ones)
   const inputNodes = useMemo(() => {
-    return nodes.filter(n => 
-      (n.type === 'input' || n.type === 'file_input') &&
-      !n.data.isConstant
-    );
+    return nodes.filter(n => isFieldNode(n) && !n.data.isConstant);
   }, [nodes]);
 
   const ioSchema = codeNode?.data.io;
@@ -109,7 +106,7 @@ export function ExecutionPanel({ workerClient }: ExecutionPanelProps) {
     for (const inputNode of inputNodes) {
       const connectedEdge = edges.find(e => e.source === inputNode.id);
       if (connectedEdge?.targetHandle) {
-        defaults[connectedEdge.targetHandle] = inputNode.data.value;
+        defaults[connectedEdge.targetHandle] = canvasValue(inputNode);
       }
     }
     
@@ -157,8 +154,8 @@ export function ExecutionPanel({ workerClient }: ExecutionPanelProps) {
       }
 
       // Mark input nodes as completed immediately
-      for (const inputNode of nodes.filter(n => n.type?.includes('input'))) {
-        setNodeExecutionStatus(inputNode.id, 'completed', { default: inputNode.data.value });
+      for (const inputNode of nodes.filter(n => isFieldNode(n))) {
+        setNodeExecutionStatus(inputNode.id, 'completed', { default: canvasValue(inputNode) });
       }
 
       // Mark code node as running

@@ -24,7 +24,7 @@ function codeNodes(name: string, graph: GraphLike): Array<{ name: string; source
 const SOURCES: Array<{ name: string; source: string }> = [
   ...EXAMPLE_BLOCKS.map((b) => ({ name: `block example ${b.id}`, source: b.source })),
   // The example flows authored in exampleFlows.ts. (EXAMPLE_FLOWS also lists the
-  // showcase tool graphs from flow/tools/*.json; those are production tools,
+  // showcase tool graphs from flow/flows/*.json; those are production tools,
   // not examples, and are not covered here.)
   ...[JULIA_STITCH_FLOW, WORLDGEN_FLOW, MANDELBROT_FLOW, EXAMPLE_ROM_GENERATOR_FLOW].flatMap((f) =>
     codeNodes(`flow ${f.name}`, f as unknown as GraphLike)

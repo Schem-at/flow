@@ -1,6 +1,5 @@
 import { describe, it, expect } from 'vitest';
 import { compileFlow, hashFlow, FlowCompileError, type FlowLike } from './flow-compiler.js';
-import { expandFormNodes } from './form.js';
 import { compileBlock } from './index.js';
 import { bytesToBase64 } from '../utils/base64.js';
 
@@ -49,7 +48,7 @@ function chainFlow(): FlowLike {
       {
         id: 'in-x',
         type: 'input',
-        data: { label: 'x', value: 5 },
+        data: { field: { name: 'x', type: { kind: 'number', default: 5 } } },
       },
       { id: 'double', type: 'code', data: { label: 'Double', code: DOUBLER, contract: doubleContract } },
       { id: 'add', type: 'code', data: { label: 'Add', code: ADDER, contract: adderContract } },
@@ -90,7 +89,7 @@ describe('compileFlow', () => {
   it('supports fan-out: one output feeding two nodes', async () => {
     const flow: FlowLike = {
       nodes: [
-        { id: 'in-x', type: 'input', data: { label: 'x', value: 4 } },
+        { id: 'in-x', type: 'input', data: { field: { name: 'x', type: { kind: 'number', default: 4 } } } },
         { id: 'd1', type: 'code', data: { label: 'D1', code: DOUBLER, contract: doubleContract } },
         { id: 'a1', type: 'code', data: { label: 'A1', code: ADDER, contract: adderContract } },
         { id: 'a2', type: 'code', data: { label: 'A2', code: ADDER, contract: adderContract } },
@@ -135,12 +134,7 @@ describe('compileFlow', () => {
   it('emits type declarations so the folded source is a parseable v2 block', () => {
     const typedFlow = chainFlow();
     typedFlow.nodes[0].data = {
-      ...typedFlow.nodes[0].data,
-      dataType: 'number',
-      widgetType: 'slider',
-      min: 0,
-      max: 20,
-      step: 1,
+      field: { name: 'x', type: { kind: 'number', widget: 'slider', min: 0, max: 20, step: 1, default: 5 } },
     };
     const folded = compileFlow(typedFlow);
     // Contract is embedded as real type syntax — widgets, bounds, defaults.
@@ -152,18 +146,13 @@ describe('compileFlow', () => {
   it('derives a publishable contract for the folded flow', () => {
     const folded = compileFlow(chainFlow());
     expect(folded.contract).toEqual({
-      inputs: { x: { kind: 'number', default: 5, widget: 'input', min: undefined, max: undefined, step: undefined } }, // Legacy inputs infer their value's type.
+      inputs: { x: { kind: 'number', default: 5 } },
       outputs: { result: { kind: 'number' } },
     });
 
     const typedFlow = chainFlow();
     typedFlow.nodes[0].data = {
-      ...typedFlow.nodes[0].data,
-      dataType: 'number',
-      widgetType: 'slider',
-      min: 0,
-      max: 20,
-      step: 1,
+      field: { name: 'x', type: { kind: 'number', widget: 'slider', min: 0, max: 20, step: 1, default: 5 } },
     };
     const typedFolded = compileFlow(typedFlow);
     expect(typedFolded.contract.inputs.x).toEqual({
@@ -364,7 +353,7 @@ async function generate(inputs) { return { y: inputs.x + 1 }; }
 `;
     const flow: FlowLike = {
       nodes: [
-        { id: 'in', type: 'input', data: { label: 'x', value: 1 } },
+        { id: 'in', type: 'input', data: { field: { name: 'x', type: { kind: 'number', default: 1 } } } },
         {
           id: 'a',
           type: 'code',
@@ -508,7 +497,7 @@ describe('compileFlow — object meta-nodes', () => {
   it('unbundles an object output into per-field reads', async () => {
     const flow: FlowLike = {
       nodes: [
-        { id: 'in', type: 'input', data: { label: 'w', value: 4 } },
+        { id: 'in', type: 'input', data: { field: { name: 'w', type: { kind: 'number', default: 4 } } } },
         { id: 'mk', type: 'code', data: { label: 'Make', code: MAKE_CFG, contract: makeCfgContract } },
         {
           id: 'ub',
@@ -874,7 +863,7 @@ describe('compileFlow — group / subflow meta-node', () => {
 
 describe('group/ungroup pure graph transforms', () => {
   const parentNodes = [
-    { id: 'in', type: 'input', data: { label: 'x', value: 5 } },
+    { id: 'in', type: 'input', data: { field: { name: 'x', type: { kind: 'number', default: 5 } } } },
     { id: 'A', type: 'code', data: { label: 'A', code: DOUBLER, contract: doubleContract } },
     { id: 'B', type: 'code', data: { label: 'B', code: ADDER, contract: adderContract } },
     { id: 'out', type: 'output', data: { label: 'result' } },
@@ -1194,60 +1183,68 @@ describe('hashFlow', () => {
   });
 });
 
-// ── form meta-node (dense input form → input + bundle expansion) ─────────────
-describe('compileFlow — form meta-node', () => {
-  function formFlow(): FlowLike {
+
+// ── sections as object sources ───────────────────────────────────────────────
+describe('compileFlow — section object port', () => {
+  const num = (id: string, name: string, def: number, extra: Record<string, unknown> = {}) => ({
+    id, type: 'input', data: { field: { name, type: { kind: 'number', default: def } }, ...extra },
+  });
+  function towerFlow(overrides: { members?: string[]; label?: string } = {}): FlowLike {
     return {
       nodes: [
+        num('n_h', 'height', 8),
+        num('n_w', 'width', 3),
+        num('n_k', 'scale', 2, { isConstant: true, value: 5 }),
         {
-          id: 'f',
-          type: 'form',
+          id: 'calc',
+          type: 'code',
           data: {
-            label: 'params',
-            fields: [
-              { name: 'a', dataType: 'number', value: 5 },
-              { name: 'b', dataType: 'number', value: 3 },
-            ],
-            bundle: { enabled: true, name: 'cfg' },
+            label: 'Calc',
+            code: 'function generate(inputs: Inputs): Outputs { const t = inputs.tower as any; return { result: t.height * t.width * (t.scale ?? 1) }; }\ntype Inputs = { tower: any };\ntype Outputs = { result: number };',
+            contract: { inputs: { tower: { kind: 'object', fields: {} } }, outputs: { result: { kind: 'number' } } },
           },
         },
-        { id: 'add', type: 'code', data: { label: 'Add', code: ADDER, contract: adderContract } },
-        { id: 'sum-out', type: 'output', data: { label: 'sum' } },
-        { id: 'cfg-out', type: 'output', data: { label: 'cfg' } },
+        { id: 'out', type: 'output', data: { label: 'result' } },
       ],
       edges: [
-        { source: 'f', target: 'add', sourceHandle: 'a', targetHandle: 'a' },
-        { source: 'f', target: 'add', sourceHandle: 'b', targetHandle: 'b' },
-        { source: 'add', target: 'sum-out', sourceHandle: 'sum', targetHandle: 'input' },
-        { source: 'f', target: 'cfg-out', sourceHandle: 'cfg', targetHandle: 'input' },
+        { source: 'sec', sourceHandle: 'section', target: 'calc', targetHandle: 'tower' },
+        { source: 'calc', sourceHandle: 'result', target: 'out', targetHandle: 'input' },
       ],
+      interface: {
+        version: 1,
+        inputs: [{ section: { id: 'sec', label: overrides.label ?? 'Tower', emitObject: true, items: (overrides.members ?? ['n_h', 'n_w', 'n_k']).map((field) => ({ field })) } }],
+        outputs: [],
+      },
     };
   }
 
-  it('expands a form into synthetic input + bundle nodes and rewires edges', () => {
-    const expanded = expandFormNodes(formFlow());
-    expect(expanded.nodes.some((n) => n.type === 'form')).toBe(false);
-    expect(expanded.nodes.filter((n) => n.type === 'input').map((n) => n.id)).toEqual(['f__f_a', 'f__f_b']);
-    expect(expanded.nodes.some((n) => n.type === 'bundle' && n.id === 'f__bundle')).toBe(true);
-    // the per-field edge now comes from the synthetic input, not the form
-    const aEdge = expanded.edges.find((e) => e.target === 'add' && e.targetHandle === 'a');
-    expect(aEdge!.source).toBe('f__f_a');
-    expect(aEdge!.sourceHandle).toBe('output');
+  it('emits one object of the member inputs, including a constant member', () => {
+    const folded = compileFlow(towerFlow());
+    expect(folded.source).toMatch(/const __sec_sec = \{ "height": __in_n_h, "width": __in_n_w, "scale": __in_n_k \};/);
+    expect(folded.inputs).toEqual({ height: 8, width: 3 });
+    expect(folded.contract.inputs).toEqual({ height: { kind: 'number', default: 8 }, width: { kind: 'number', default: 3 } });
   });
 
-  it('folds per-field handles and the bundled object, and runs', async () => {
-    const folded = compileFlow(formFlow());
-    expect(folded.contract.inputs.a?.kind).toBe('number');
-    expect(folded.contract.inputs.b?.kind).toBe('number');
-    const result = await runFolded(folded.source, { a: 5, b: 3 });
-    expect(result.sum).toBe(8); // add(a, b)
-    expect(result.cfg).toEqual({ a: 5, b: 3 }); // bundled object handle
+  it('hashes membership of a wired section but not its presentation', () => {
+    const base = hashFlow(towerFlow());
+    expect(hashFlow(towerFlow({ label: 'Renamed' }))).toBe(base);
+    expect(hashFlow(towerFlow({ members: ['n_h', 'n_w'] }))).not.toBe(base);
+    const unwired = towerFlow();
+    unwired.edges = unwired.edges.slice(1);
+    const unwiredSmaller = towerFlow({ members: ['n_h'] });
+    unwiredSmaller.edges = unwiredSmaller.edges.slice(1);
+    expect(hashFlow(unwiredSmaller)).toBe(hashFlow(unwired));
   });
 
-  it('field value/config changes change the flow hash', () => {
-    const base = hashFlow(formFlow());
-    const changed = formFlow();
-    (changed.nodes[0].data as { fields: { value: number }[] }).fields[0].value = 99;
-    expect(hashFlow(changed)).not.toBe(base);
+  it('refuses an input node that has no field definition', () => {
+    const flow = towerFlow();
+    flow.nodes[0] = { id: 'n_h', type: 'input', data: { label: 'height', value: 8 } };
+    expect(() => compileFlow(flow)).toThrow('Input node "n_h" has no field definition (data.field). This flow is not in format 3.');
+  });
+
+  it('refuses two exposed inputs with the same name', () => {
+    const flow = towerFlow();
+    flow.nodes[1] = num('n_w', 'height', 3);
+    expect(() => compileFlow(flow)).toThrow('Duplicate input name "height" on nodes "n_h" and "n_w"');
   });
 });

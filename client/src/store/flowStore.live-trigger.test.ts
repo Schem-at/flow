@@ -11,7 +11,7 @@ import { useFlowStore } from './flowStore';
 
 function seedNode(id: string, type: string, value: unknown) {
   useFlowStore.setState({
-    nodes: [{ id, type, position: { x: 0, y: 0 }, data: { value } }] as never,
+    nodes: [{ id, type, position: { x: 0, y: 0 }, data: { value, ...(type.includes('input') ? { field: { name: 'n', type: { kind: 'number', default: 0 } } } : {}) } }] as never,
     edges: [],
   });
 }
@@ -48,17 +48,38 @@ describe('updateNodeData → live execution trigger', () => {
     expect(fireCountOnValueChange('n1', 'file_input')).toBe(1);
   });
 
-  it('fires when a FORM field changes (fields, not value)', () => {
+  it('fires when an input\'s DEFAULT changes (its field, not its canvas value)', () => {
     useFlowStore.setState({
-      nodes: [{ id: 'f1', type: 'form', position: { x: 0, y: 0 }, data: { fields: [{ name: 'a', value: 0 }] } }] as never,
+      nodes: [{ id: 'd1', type: 'input', position: { x: 0, y: 0 }, data: { field: { name: 'a', type: { kind: 'number', default: 0 } } } }] as never,
       edges: [],
     });
     const spy = vi.fn();
     window.addEventListener('polymerase:liveExecutionTrigger', spy);
-    useFlowStore.getState().updateNodeData('f1', { fields: [{ name: 'a', value: 7 }] } as never);
+    useFlowStore.getState().updateNodeData('d1', { field: { name: 'a', type: { kind: 'number', default: 7 } } });
     vi.advanceTimersByTime(350);
     window.removeEventListener('polymerase:liveExecutionTrigger', spy);
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does NOT fire when only the presentation of a field changes (label, description)', () => {
+    const field = { name: 'a', type: { kind: 'number', default: 0 } };
+    useFlowStore.setState({ nodes: [{ id: 'p1', type: 'input', position: { x: 0, y: 0 }, data: { field } }] as never, edges: [] });
+    const spy = vi.fn();
+    window.addEventListener('polymerase:liveExecutionTrigger', spy);
+    useFlowStore.getState().updateNodeData('p1', { field: { ...field, label: 'A', description: 'The first one.' } } as never);
+    vi.advanceTimersByTime(350);
+    window.removeEventListener('polymerase:liveExecutionTrigger', spy);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('does NOT fire when the default changes under a canvas value, which is what runs', () => {
+    useFlowStore.setState({ nodes: [{ id: 'p2', type: 'input', position: { x: 0, y: 0 }, data: { value: 5, field: { name: 'a', type: { kind: 'number', default: 0 } } } }] as never, edges: [] });
+    const spy = vi.fn();
+    window.addEventListener('polymerase:liveExecutionTrigger', spy);
+    useFlowStore.getState().updateNodeData('p2', { field: { name: 'a', type: { kind: 'number', default: 9 } } } as never);
+    vi.advanceTimersByTime(350);
+    window.removeEventListener('polymerase:liveExecutionTrigger', spy);
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it('does NOT fire for a non-value node (e.g. viewer)', () => {

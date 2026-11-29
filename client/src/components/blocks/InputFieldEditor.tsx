@@ -1,30 +1,41 @@
 import { useState, useEffect } from 'react';
-import { getToolInputContract, inputFieldType, inputName, defaultValueForType, type ToolInputNode } from '@flow/core';
+import { FIELD_NAME_RE, fieldOf, isFieldNode, type FlowField } from '@flow/core';
 import { useFlowStore } from '../../store/flowStore';
 import { TypeEditor } from './ContractBuilder';
 import { ToolFieldSettings } from './ToolFieldSettings';
 
-/** Same authoring controls for a standalone input and a field inside a form. */
-export function InputFieldEditor({ node, onChange }: { node: ToolInputNode; onChange: (patch: Record<string, any>) => void }) {
+const RESERVED = ['__proto__', 'constructor', 'prototype'];
+
+/** Why a name cannot be used for a field, or '' when it can. */
+export function fieldNameError(name: string, otherNames: Iterable<string>): string {
+  if (!FIELD_NAME_RE.test(name) || RESERVED.includes(name)) return 'Use letters, numbers and underscores, starting with a letter.';
+  if (new Set(otherNames).has(name)) return 'Another input already uses this name.';
+  return '';
+}
+
+interface Props {
+  node: { id: string; type?: string; data: Record<string, any> };
+  /** A new field, and `value: undefined` when the canvas value no longer fits the type. */
+  onChange: (patch: { field: FlowField; value?: unknown }) => void;
+}
+
+/** Edits the one definition an input node carries: `data.field`. */
+export function InputFieldEditor({ node, onChange }: Props) {
   const nodes = useFlowStore(s => s.nodes);
-  let fields: ReturnType<typeof getToolInputContract>['fields'] = [];
-  try { fields = getToolInputContract({ nodes }).fields; } catch { /* The preview reports invalid imported contracts. */ }
-  const name = fields.find(f => f.node.id === node.id)?.name ?? inputName(node), type = inputFieldType(node);
-  const [draft, setDraft] = useState(name);
+  const field = fieldOf(node);
+  const others = nodes.filter(n => n.id !== node.id && isFieldNode(n)).map(n => n.data.field?.name).filter((n): n is string => typeof n === 'string');
+  const [draft, setDraft] = useState(field.name);
   const [error, setError] = useState('');
-  useEffect(() => { setDraft(name); setError(''); }, [name]);
+  useEffect(() => { setDraft(field.name); setError(''); }, [field.name]);
   return <div className="nodrag nopan space-y-4 border-t border-white/10 pt-4 text-xs text-neutral-400">
-    <label className="block">API name<input aria-label="API name" className="mt-1 w-full rounded border border-neutral-700 bg-neutral-950 px-2 py-2 font-mono text-neutral-200" value={draft} onChange={e => setDraft(e.target.value)} onBlur={() => {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(draft) || ['__proto__','constructor','prototype'].includes(draft)) { setError('Use letters, numbers and underscores, starting with a letter.'); return; }
-      if (fields.some(f => f.name === draft && f.node.id !== node.id)) { setError('Another field already uses this API name.'); return; }
-      setError(''); onChange({ inputName: draft });
+    <label className="block">Name<input aria-label="Field name" className="mt-1 w-full rounded border border-neutral-700 bg-neutral-950 px-2 py-2 font-mono text-neutral-200" value={draft} onChange={e => setDraft(e.target.value)} onBlur={() => {
+      const problem = fieldNameError(draft, others);
+      setError(problem);
+      if (!problem && draft !== field.name) onChange({ field: { ...field, name: draft } });
     }}/></label>
     {error && <p role="alert" className="text-red-400">{error}</p>}
-    <p className="text-[11px] text-neutral-500">This key identifies the parameter. Display labels can change without changing the API.</p>
-    <div><p className="mb-2">Value type and constraints</p><TypeEditor type={type} onChange={fieldType => {
-      const defaultChanged = 'default' in fieldType && fieldType.default !== ('default' in type ? type.default : undefined);
-      onChange({ inputName: name, fieldType, ...(fieldType.kind !== type.kind || defaultChanged ? { value: defaultValueForType(fieldType) } : {}) });
-    }}/></div>
-    <ToolFieldSettings value={node.data?.toolField} onChange={toolField => onChange({ inputName: name, toolField })}/>
+    <p className="text-[11px] text-neutral-500">The key used by the API and the command line. The label can change without changing it.</p>
+    <div><p className="mb-2">Type, default and constraints</p><TypeEditor type={field.type} onChange={type => onChange({ field: { ...field, type }, ...(type.kind !== field.type.kind ? { value: undefined } : {}) })}/></div>
+    <ToolFieldSettings field={field} names={nodes.filter(n => n.id !== node.id && isFieldNode(n) && !n.data.isConstant).map(n => n.data.field?.name).filter((n): n is string => typeof n === 'string')} onChange={next => onChange({ field: next })}/>
   </div>;
 }

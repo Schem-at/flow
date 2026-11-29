@@ -1,6 +1,6 @@
 /**
- * OutputNode - Universal output node for subflows
- * Marks data that should be exposed as an output when the flow is used as a subflow.
+ * OutputNode - Universal output node
+ * Marks data that the flow gives back: an output of its contract.
  * Can optionally trigger file download if the data supports it.
  */
 
@@ -427,10 +427,10 @@ const OutputNode = memo(({ id, data, selected }: NodeProps & { data: OutputNodeD
         )}
       </div>
       
-      {/* Subflow indicator */}
+      {/* Output indicator */}
       <div className="px-3 pb-2">
         <div className="text-[9px] text-neutral-600 text-center">
-          Exposed as subflow output
+          Exposed as a flow output
         </div>
       </div>
     </div>

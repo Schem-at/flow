@@ -509,7 +509,7 @@ const ViewerNode = memo(({ id, data, selected, width, height }: NodeProps & { da
           if (outputs.length === 1) upstreamType = outputs[0];
         }
       } else {
-        // Group / map / subflow meta-nodes carry typed boundary ports instead of
+        // Group / map meta-nodes carry typed boundary ports instead of
         // a `contract` — resolve the output FlowType from those so the typed
         // viewer (e.g. schematic gallery) works when the source is a group.
         const ports = data?.groupOutputs ?? data?.bodyOutputs;

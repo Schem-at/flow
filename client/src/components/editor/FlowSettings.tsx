@@ -204,8 +204,8 @@ export function FlowSettings({ onClose }: FlowSettingsProps) {
   const guardPublish = async (publish: () => void | Promise<void>) => {
     setLinting(true);
     try {
-      const { nodes, edges, flowMetadata } = useFlowStore.getState();
-      const issues = await lintToolForPublish({ nodes, edges, metadata: { ...(flowMetadata ?? {}), ...(data?.metadata ?? {}), tool: toolSettings() } });
+      const { nodes, edges, flowMetadata, flowInterface } = useFlowStore.getState();
+      const issues = await lintToolForPublish({ nodes, edges, interface: flowInterface, metadata: { ...(flowMetadata ?? {}), ...(data?.metadata ?? {}), tool: toolSettings() } });
       setLintIssues(issues);
       if (hasLintErrors(issues)) return;
       if (hasChanges && canEdit) await saveMutation.mutateAsync();

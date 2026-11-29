@@ -157,6 +157,8 @@ export function Home() {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
+          // The whole document: format and interface travel with the graph.
+          ...(original.flow?.jsonContent ?? {}),
           name: `${flow.name} (copy)`,
           nodes: original.flow?.jsonContent?.nodes || [],
           edges: original.flow?.jsonContent?.edges || [],

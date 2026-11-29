@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { compileBlock, compileFlow } from '@flow/core';
+import { compileBlock, compileFlow, assertFlowFormat, getFlowContract } from '@flow/core';
+import { useFlowStore } from '../store/flowStore';
 import { EXAMPLE_FLOWS, EXAMPLE_ROM_GENERATOR_FLOW, ROM_BUILD_SOURCE, ROM_BUILD_CONTRACT } from './exampleFlows';
 import { parseBlockSource } from './block/parser';
 
@@ -25,6 +26,33 @@ describe('EXAMPLE_FLOWS', () => {
       'example-mandelbrot',
       'example-rom-generator',
     ]);
+  });
+
+  for (const flow of EXAMPLE_FLOWS) {
+    it(`${flow.id}: is a format 3 document the editor loads and can save again`, () => {
+      expect(() => assertFlowFormat(flow)).not.toThrow();
+      expect(() => getFlowContract(flow)).not.toThrow();
+      expect(flow.nodes.some((n) => (n.type as string) === 'form' || (n.type as string) === 'subflow')).toBe(false);
+      useFlowStore.getState().loadFlow(flow);
+      const saved = useFlowStore.getState().exportFlow();
+      expect(saved.format).toBe(3);
+      expect(getFlowContract(saved).fields.map((f) => f.name)).toEqual(getFlowContract(flow).fields.map((f) => f.name));
+      useFlowStore.getState().clearFlow();
+    });
+  }
+
+  it('example-rom-generator asks for its parameters as one section of plain inputs', () => {
+    const contract = getFlowContract(EXAMPLE_ROM_GENERATOR_FLOW);
+    expect(contract.interface.inputs).toHaveLength(1);
+    const item = contract.interface.inputs[0];
+    if (!('section' in item)) throw new Error('expected a section');
+    expect(item.section).toMatchObject({ id: 'rom-parameters', label: 'ROM Parameters', columns: 2 });
+    expect(item.section.fields.map((f) => f.name)).toEqual([
+      'data', 'sourceBase', 'targetBase', 'bitWidth', 'wordsPerRow', 'xStagger', 'zStagger',
+      'staggerIntersectionMode', 'invertWord', 'solidBlockOn0', 'redstoneBlockOn15', 'solidBlock',
+    ]);
+    expect(contract.defaults).toMatchObject({ data: '0123456789abcdef', sourceBase: 16, bitWidth: 2, xStagger: 'none', invertWord: true, solidBlock: 'minecraft:red_concrete' });
+    expect(item.section.fields.every((f) => f.node.type === 'input')).toBe(true);
   });
 
   it('example-rom-generator folds and emits a schematic rom output', () => {

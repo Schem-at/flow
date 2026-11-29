@@ -1,3 +1,4 @@
+import { fromStoredFlow } from '../../lib/storedFlow';
 import { uuid } from '../../lib/uuid';
 /**
  * Editor - Main flow editor component with execution state visualization
@@ -19,8 +20,9 @@ import {
 import '@xyflow/react/dist/style.css';
 import type { Edge } from '@xyflow/react';
 import type { CompiledFlow, TracedResult } from '@flow/core';
-import { validateToolInputs, compileFlow, compileBlock, hashFlowStructure, FlowCompileError } from '@flow/core';
+import { isFieldNode, validateInputs, compileFlow, compileBlock, hashFlowStructure, FlowCompileError } from '@flow/core';
 import { type FlowNode } from '../../store/flowStore';
+import { copiedInputData, fieldNamesIn, newInputNodeData } from '../../lib/inputFields';
 import {
   collectFlowInputs,
   collectOutputNames,
@@ -107,6 +109,7 @@ export function Editor() {
     getStaleNodes,
     groupSelected,
     ungroupNode,
+    flowInterface,
   } = useFlowStore();
 
   // Auto-arrange the graph into a clean left-to-right layered layout (ELK).
@@ -149,11 +152,22 @@ export function Editor() {
     retry: false,
   });
 
+  // Why the last flow document was refused (wrong format), if it was.
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   // Load flow data when fetched — only once per flow ID
   useEffect(() => {
     if (flowData && flowData.id && hasLoadedFlowRef.current !== flowData.id) {
       hasLoadedFlowRef.current = flowData.id;
-      loadFlow({ ...flowData.jsonContent, name: flowData.name, version: flowData.version, metadata: flowData.metadata });
+      // loadFlow refuses a document that is not in the current format, before
+      // it touches the canvas; show why instead of an empty or half-loaded flow.
+      try {
+        loadFlow({ ...fromStoredFlow(flowData.jsonContent, flowData.metadata), name: flowData.name, version: flowData.version, metadata: flowData.metadata });
+      } catch (err) {
+        setLoadError((err as Error).message);
+        return;
+      }
+      setLoadError(null);
       setFlowId(flowData.id);
       if (flowData.name) setFlowName(flowData.name);
     }
@@ -170,7 +184,13 @@ export function Editor() {
     const example = EXAMPLE_FLOWS.find((f) => f.id === exampleId);
     if (!example) return;
     hasLoadedFlowRef.current = key;
-    loadFlow({ ...example, id: '', createdAt: Date.now() });
+    try {
+      loadFlow({ ...example, id: '', createdAt: Date.now() });
+    } catch (err) {
+      setLoadError((err as Error).message);
+      return;
+    }
+    setLoadError(null);
     // Examples are ephemeral — force flowId null so "Save" creates a fresh flow
     // AND so the store→URL sync below doesn't think we have a saved flow to
     // redirect to (it would otherwise bounce us back to the previous /flow/:id).
@@ -277,7 +297,8 @@ export function Editor() {
         x: nodeToClone.position.x + 30,
         y: nodeToClone.position.y + 30,
       },
-      data: { ...nodeToClone.data },
+      // A copy of an input is a new field: it needs a name of its own.
+      data: isFieldNode(nodeToClone) ? copiedInputData(nodeToClone.data, fieldNamesIn(nodes)) : { ...nodeToClone.data },
       selected: false,
     };
     
@@ -324,17 +345,23 @@ export function Editor() {
     const offsetX = 50;
     const offsetY = 50;
     
-    // Create new nodes
-    const newNodes: FlowNode[] = clipboard.nodes.map(node => ({
-      ...node,
-      id: idMap.get(node.id)!,
-      position: {
-        x: node.position.x + offsetX,
-        y: node.position.y + offsetY,
-      },
-      data: { ...node.data },
-      selected: true,
-    }));
+    // Create new nodes. A pasted input is a new field, so it gets a name that
+    // is free among the fields already here and the ones pasted with it.
+    const names = fieldNamesIn(nodes);
+    const newNodes: FlowNode[] = clipboard.nodes.map(node => {
+      const data = isFieldNode(node) ? copiedInputData(node.data, names) : { ...node.data };
+      if (isFieldNode(node) && data.field) names.push(data.field.name);
+      return {
+        ...node,
+        id: idMap.get(node.id)!,
+        position: {
+          x: node.position.x + offsetX,
+          y: node.position.y + offsetY,
+        },
+        data,
+        selected: true,
+      };
+    });
     
     // Create new edges with updated IDs
     const newEdges: Edge[] = clipboard.edges.map(edge => ({
@@ -543,7 +570,7 @@ export function Editor() {
       const parsed = await parseBlockSource(code);
 
       const baseName =
-        (sourceNode?.type === 'input' && sourceNode.data.label) ||
+        (sourceNode?.type === 'input' && sourceNode.data.field?.name) ||
         pending.sourceHandle ||
         pending.sourceType.kind;
       let name = String(baseName);
@@ -616,12 +643,6 @@ export function Editor() {
   // Nested schematic handles in trace/output values are deep-resolved by the
   // shared client (`workerClient.resolveSchematicHandles`) so SCHEMATIC nodes
   // render on the canvas and in the viewer.
-  //
-  // The one node type the folder does NOT compile is `subflow` (an embedded
-  // `flowDefinition` run via `executeSubflow`). Flows containing a subflow are
-  // routed through `runSubflowLegacy` below — a trimmed, subflow-aware
-  // executor — so that (rare) feature is preserved, not regressed. Everything
-  // else (all examples, all meta nodes) runs the unified path.
   // ════════════════════════════════════════════════════════════════════════
 
   /**
@@ -633,7 +654,7 @@ export function Editor() {
    *   so we avoid needless churn (and re-resolving schematic handles). The
    *   manual quick-run passes `false` to repaint everything.
    *
-   * GRACEFUL FALLBACK: a FlowCompileError (mid-edit graph, or a subflow node)
+   * GRACEFUL FALLBACK: a FlowCompileError (a mid-edit graph)
    * or an executeScript throw never blanks the canvas — it surfaces in the
    * ExecutionPanel + leaves existing node state intact.
    */
@@ -658,8 +679,10 @@ export function Editor() {
       // 2. FOLD with trace (cached by graph structure + code so slider drags skip recompiling).
       let compiled: CompiledFlow;
       try {
-        inputValues = validateToolInputs({ nodes, edges }, collectFlowInputs(nodes));
-        const flowArg = { nodes: nodes as never, edges: edges as never };
+        // An editor run starts from what is on the canvas: each field's canvas
+        // value when set, else its default.
+        const flowArg = { nodes: nodes as never, edges: edges as never, interface: flowInterface };
+        inputValues = validateInputs(flowArg, collectFlowInputs(nodes));
         const structKey = `${hashFlowStructure(flowArg)}:trace`;
         if (foldCacheRef.current?.key === structKey) {
           compiled = foldCacheRef.current.compiled;
@@ -850,6 +873,7 @@ export function Editor() {
     [
       nodes,
       edges,
+      flowInterface,
       setIsExecuting,
       clearExecutionLogs,
       addExecutionLog,
@@ -962,7 +986,9 @@ export function Editor() {
       
       if (!position) return;
 
-      const nodeData = dataString ? JSON.parse(dataString) : { label: `${type} node` };
+      const dropped = dataString ? JSON.parse(dataString) : { label: `${type} node` };
+      // Inputs arrive as a kind; their field is built here so its name is unique in this flow.
+      const nodeData = dropped.inputKind ? newInputNodeData(dropped.inputKind, useFlowStore.getState().nodes) : dropped;
       const extraNodeProps = nodePropsString ? JSON.parse(nodePropsString) : {};
 
       const newNode: FlowNode = {
@@ -1162,14 +1188,14 @@ export function Editor() {
           resolve to a bounded height and its internal scroll never engages,
           stretching the whole page past 100vh. */}
       <div className="flex-1 flex relative min-h-0">
-        {showToolForm && <ToolFormPreview nodes={nodes.map(node => ({ ...node, type: node.type ?? 'unknown' }))} updateNode={(id, data) => useFlowStore.getState().updateNodeData(id, data)} onClose={() => setShowToolForm(false)}/>}
+        {showToolForm && <ToolFormPreview flow={{ nodes, edges, interface: flowInterface }} updateNode={(id, data) => useFlowStore.getState().updateNodeData(id, data)} onClose={() => setShowToolForm(false)}/>}
         {/* Node Toolbar - Desktop sidebar */}
         {!isMobile && <Toolbar />}
 
         <div className="flex-1 relative min-w-0">
-        {flowError && (
-          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-red-500/20 border border-red-500/40 rounded-lg text-red-400 text-sm">
-            Failed to load flow: {(flowError as Error).message}
+        {(flowError || loadError) && (
+          <div role="alert" className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 bg-red-500/20 border border-red-500/40 rounded-lg text-red-400 text-sm">
+            Failed to load flow: {flowError ? (flowError as Error).message : loadError}
           </div>
         )}
         {isFlowLoading && (
@@ -1231,7 +1257,6 @@ export function Editor() {
                   case 'code': return '#22c55e40';
                   case 'input': return '#a855f7';
                   case 'viewer': return '#ec4899';
-                  case 'subflow': return '#6366f1';
                   case 'file_input': return '#f97316';
                   case 'output': return '#06b6d4';
                   case 'preview': return '#ec4899';

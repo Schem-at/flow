@@ -1,5 +1,5 @@
 /**
- * GroupSubgraphPreview — a READ-ONLY render of a group/subflow's nested subgraph
+ * GroupSubgraphPreview — a READ-ONLY render of a group's nested subgraph
  * using the SAME React Flow + node types as the main canvas, so the hover peek
  * looks like the group physically contains the graph. Nodes can't be dragged,
  * selected or connected, but the view itself pans (drag) and zooms (wheel/pinch).

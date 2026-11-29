@@ -41,7 +41,7 @@ beforeAll(() => {
 function fakeResult(outputs: Record<string, unknown>): FlowRunResult {
   const keys = Object.keys(outputs);
   return {
-    flow: { nodes: [], edges: [] },
+    flow: { format: 3, nodes: [], edges: [] },
     outputs,
     primaryKey: keys[0] ?? null,
     primaryOutput: keys.length ? outputs[keys[0]] : undefined,
@@ -52,8 +52,9 @@ function fakeResult(outputs: Record<string, unknown>): FlowRunResult {
 
 function makeKindFlow(): FlowLike {
   return {
+    format: 3,
     nodes: [
-      { id: 'in_t', type: 'input', data: { label: 'tag', inputType: 'text', value: 'a' } },
+      { id: 'in_t', type: 'input', data: { field: { name: 'tag', type: { kind: 'string', default: 'a' } } } },
       {
         id: 'kind',
         type: 'script',
@@ -76,17 +77,18 @@ return { kind: typeof tag };
 
 function makeTowerFlow(): FlowLike & { metadata: { name: string; schemaVersion: number } } {
   return {
+    format: 3,
     metadata: { name: 'Mini Tower', schemaVersion: 2 },
     nodes: [
       {
         id: 'in_h',
         type: 'input',
-        data: { label: 'height', inputType: 'number', value: 4 },
+        data: { field: { name: 'height', type: { kind: 'number', default: 4 } } },
       },
       {
         id: 'in_blk',
         type: 'input',
-        data: { label: 'block', inputType: 'text', value: 'minecraft:stone_bricks' },
+        data: { field: { name: 'block', type: { kind: 'string', default: 'minecraft:stone_bricks' } } },
       },
       {
         id: 'build',
@@ -163,11 +165,12 @@ describe('@flow/runtime', () => {
 
       // Build a flow that loads a schematic input and counts its blocks
       const counterFlow: FlowLike = {
+        format: 3,
         nodes: [
           {
             id: 'in_s',
             type: 'input',
-            data: { label: 'build', dataType: 'schematic', value: null },
+            data: { field: { name: 'build', type: { kind: 'schematic' } } },
           },
           {
             id: 'count',
@@ -373,5 +376,48 @@ describe('flow-cli.mjs input handling', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('format 3 and sections', () => {
+  it('refuses a document that is not format 3', async () => {
+    const old = { nodes: [{ id: 'in', type: 'input', data: { label: 'x', value: 1 } }], edges: [] } as any;
+    expect(() => inspectFlow(old)).toThrow('Unsupported flow format: found none, expected 3');
+    await expect(runFlow(JSON.stringify({ ...old, format: 2 }))).rejects.toThrow('Unsupported flow format: found 2, expected 3');
+  });
+
+  it('delivers a whole section to a script as one object', async () => {
+    const flow: FlowLike = {
+      format: 3,
+      nodes: [
+        { id: 'n_h', type: 'input', data: { field: { name: 'height', type: { kind: 'number', default: 4 } } } },
+        { id: 'n_w', type: 'input', data: { field: { name: 'width', type: { kind: 'number', default: 3 } } } },
+        {
+          id: 'calc',
+          type: 'script',
+          data: {
+            label: 'Area',
+            code: `
+const tower = input.object('tower');
+return { area: tower.height * tower.width };
+`,
+          },
+        },
+        { id: 'out', type: 'output', data: { label: 'area' } },
+      ],
+      edges: [
+        { source: 'sec', sourceHandle: 'section', target: 'calc', targetHandle: 'tower' },
+        { source: 'calc', target: 'out' },
+      ],
+      interface: {
+        version: 1,
+        inputs: [{ section: { id: 'sec', label: 'Tower', emitObject: true, items: [{ field: 'n_h' }, { field: 'n_w' }] } }],
+        outputs: [],
+      },
+    };
+    expect((await runFlow(flow)).primaryOutput).toBe(12);
+    expect((await runFlow(flow, { inputs: { height: 10 } })).primaryOutput).toBe(30);
+    const info = inspectFlow(flow);
+    expect(info.inputs.map((i) => [i.name, i.section])).toEqual([['height', 'Tower'], ['width', 'Tower']]);
   });
 });
