@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flow Studio</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #111112; color: #ececef; font-family: system-ui, sans-serif; }
+  canvas { display: block; outline: none; }
+  #boot { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: #111112; transition: opacity .25s ease; }
+  #boot.done { opacity: 0; pointer-events: none; }
+  .loading { display: flex; align-items: center; gap: 12px; font-size: 13px; letter-spacing: .01em; color: #8b8b93; }
+  .spinner { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid #2c2c31; border-top-color: #8b8b93; animation: spin .9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } #boot { transition: none; } }
+  .card { width: min(520px, calc(100vw - 48px)); padding: 24px; background: #18181a; border: 1px solid #2c2c31; border-radius: 10px; }
+  .card h1 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+  .card p { margin: 0 0 12px; font-size: 13px; line-height: 1.55; color: #b4b4bb; }
+  .card pre { margin: 0 0 16px; padding: 10px 12px; max-height: 160px; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #111112; border: 1px solid #2c2c31; border-radius: 6px; font: 12px/1.5 ui-monospace, Menlo, monospace; color: #d7a4a4; }
+  .card code { font: 12px ui-monospace, Menlo, monospace; color: #ececef; }
+  .card a { color: #ececef; font-size: 13px; text-underline-offset: 3px; }
+</style>
+</head>
+<body>
+<div id="boot" role="status" aria-live="polite">
+  <div class="loading"><span class="spinner" aria-hidden="true"></span>Initializing studio…</div>
+</div>
+<script type="module">
+  const boot = document.getElementById('boot');
+  let ready = false;
+
+  function fail(title, explanation, detail) {
+    if (ready) return;
+    ready = true;
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.setAttribute('role', 'alert');
+    const h1 = document.createElement('h1');
+    h1.textContent = title;
+    const p = document.createElement('p');
+    p.innerHTML = explanation;
+    card.append(h1, p);
+    if (detail) {
+      const pre = document.createElement('pre');
+      pre.textContent = String(detail);
+      card.append(pre);
+    }
+    const back = document.createElement('a');
+    back.href = '/';
+    back.target = '_top';
+    back.textContent = '← Back to tools';
+    back.addEventListener('click', (event) => {
+      const bridge = window.parent !== window ? window.parent.__FLOW_BRIDGE__ : null;
+      if (!bridge) return;
+      event.preventDefault();
+      bridge.navigate('/');
+    });
+    card.append(back);
+    boot.replaceChildren(card);
+    boot.classList.remove('done');
+  }
+
+  function started() {
+    if (ready) return;
+    ready = true;
+    boot.classList.add('done');
+    setTimeout(() => boot.remove(), 300);
+  }
+
+  const message = (error) => (error && (error.message || String(error))) || 'Unknown error';
+  // A crash while starting has no other place to show; after start the studio reports its own errors.
+  addEventListener('error', (event) => fail('The studio stopped while starting', 'An error was thrown before the editor was ready.', event.message));
+  addEventListener('unhandledrejection', (event) => fail('The studio stopped while starting', 'An error was thrown before the editor was ready.', message(event.reason)));
+
+  async function start() {
+    if (typeof WebAssembly !== 'object') {
+      return fail('WebAssembly is not available', 'The editor runs as WebAssembly, and this browser has it turned off or does not support it.');
+    }
+    const hasWebGpu = 'gpu' in navigator;
+    const hasWebGl2 = !!document.createElement('canvas').getContext('webgl2');
+    if (!hasWebGpu && !hasWebGl2) {
+      return fail('No graphics backend', 'The editor draws with WebGPU, or WebGL2 when WebGPU is missing. This browser offers neither. Turning on hardware acceleration usually fixes it.');
+    }
+
+    let studio;
+    try {
+      studio = await import('./pkg/flow_studio.js');
+    } catch (error) {
+      return fail('The studio bundle did not load', 'Could not load <code>/studio/pkg/flow_studio.js</code>. If you are developing locally, build it with <code>bun run build:studio</code>.', message(error));
+    }
+    try {
+      await studio.default();
+    } catch (error) {
+      return fail('WebAssembly failed to initialize', 'The studio module <code>flow_studio_bg.wasm</code> could not be compiled or instantiated.', message(error));
+    }
+    try {
+      await studio.start_flow_studio();
+    } catch (error) {
+      return fail('The studio failed to start', 'The editor could not open its window' + (hasWebGpu ? '' : ' (WebGPU is missing, so it used WebGL2)') + '.', message(error));
+    }
+    started();
+  }
+  start();
+</script>
+</body>
+</html>

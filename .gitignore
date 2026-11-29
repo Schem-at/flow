@@ -26,6 +26,9 @@ CLAUDE.md
 docs/superpowers/
 **/superpowers/
 
+# GPUI flow-studio WASM bundle, built from the FlowNodes repo (bun run build:studio)
+client/public/studio/pkg/
+
 # Local SQLite database (runtime state)
 server/data/*.db
 server/data/*.db-shm

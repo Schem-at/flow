@@ -12,6 +12,7 @@
   "scripts": {
     "dev": "turbo dev --filter=client",
     "build": "node scripts/check-nucleation.mjs && turbo build",
+    "build:studio": "sh scripts/build-studio.sh",
     "deploy": "turbo build && cp -r client/dist/ ../public/flow/",
     "check:nucleation": "node scripts/check-nucleation.mjs"
   },

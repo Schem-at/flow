@@ -8,7 +8,7 @@ import { useEffect, useState, lazy, Suspense } from 'react';
 import { ReactFlowProvider } from '@xyflow/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
-const Editor = lazy(() => loadRoute(() => import('./components/editor/Editor')).then(m => ({ default: m.Editor })));
+const GpuiEditor = lazy(() => loadRoute(() => import('./components/editor/GpuiEditor')).then(m => ({ default: m.GpuiEditor })));
 import { EditorErrorBoundary } from './components/editor/EditorErrorBoundary';
 const ToolCatalogue = lazy(() => loadRoute(() => import("./components/ToolCatalogue")).then(m => ({ default: m.ToolCatalogue })));
 const Home = lazy(() => loadRoute(() => import('./components/Home')).then(m => ({ default: m.Home })));
@@ -70,15 +70,15 @@ function App() {
 						<Route path="/review" element={<ReviewQueue />} />
 						{/* Top-level boundary so a non-node editor crash shows a
 						    recoverable error screen with a reload button, not a white page. */}
-						<Route path="/editor" element={<EditorErrorBoundary><Editor /></EditorErrorBoundary>} />
-						<Route path="/editor/:flowId" element={<EditorErrorBoundary><Editor /></EditorErrorBoundary>} />
+						<Route path="/editor" element={<EditorErrorBoundary><GpuiEditor /></EditorErrorBoundary>} />
+						<Route path="/editor/:flowId" element={<EditorErrorBoundary><GpuiEditor /></EditorErrorBoundary>} />
 						{/* Run-as-tool player (read-only). Supports ?example=<id>. */}
 						<Route path="/run" element={<FlowRunner />} />
 						<Route path="/run/:flowId" element={<FlowRunner />} />
 						{/* Chromeless embed player for <iframe>. Supports ?example=<id>. */}
 						<Route path="/embed" element={<FlowRunner embed />} />
 						<Route path="/embed/:flowId" element={<FlowRunner embed />} />
-						<Route path="/flow/:flowId" element={<EditorErrorBoundary><Editor /></EditorErrorBoundary>} />
+						<Route path="/flow/:flowId" element={<EditorErrorBoundary><GpuiEditor /></EditorErrorBoundary>} />
 					</Routes></Suspense></EditorErrorBoundary>
 					{/* Global, event-driven (flow:open-docs / ⌘⇧D) API reference */}
 					{docsLoaded && <Suspense fallback={null}><DocsModal initiallyOpen /></Suspense>}
