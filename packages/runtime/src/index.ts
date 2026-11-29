@@ -12,7 +12,6 @@
  */
 
 import {
-  compileBlock,
   compileFlow,
   createLogger,
   createZipArchive,
@@ -27,18 +26,23 @@ import {
   blockCatalog,
   validateInputs,
   fieldLabel,
+  hashFlowStructure,
   initializeSchematicProvider,
   isSimpleScriptSource,
   loadedNucleationModule,
   packFlowBundle,
   setNucleationModule,
   unpackFlowBundle,
+  unpackFlowBundleWithCompiled,
+  type CompileProfile,
   type CompiledFlow,
   type ContextProviders,
   type ExportFormat,
   type FlowLike,
   type LogEntry,
   type NodeTraceEntry,
+  type PackFlowBundleOptions,
+  type PrecompiledFlowArtifact,
   type SchematicExportFormat,
   type ZipEntryInput,
 } from '@flow/core';
@@ -47,11 +51,15 @@ export {
   compileFlow,
   packFlowBundle,
   unpackFlowBundle,
+  unpackFlowBundleWithCompiled,
   exportSchematicBytes,
   setNucleationModule,
   loadedNucleationModule,
   type FlowLike,
+  type CompileProfile,
   type CompiledFlow,
+  type PackFlowBundleOptions,
+  type PrecompiledFlowArtifact,
   type ExportFormat,
   type SchematicExportFormat,
   type NodeTraceEntry,
@@ -107,6 +115,10 @@ export interface RunFlowOptions {
   signal?: AbortSignal;
   /** Record per-node execution trace & timings (default false for peak speed). */
   trace?: boolean;
+  /** Compilation profile (`'release'` default when `!trace`, `'interactive'` when tracing). */
+  profile?: CompileProfile;
+  /** Use embedded AOT `compiled.json` from `.flow` bundles when present (default true). */
+  usePrecompiled?: boolean;
   /** Reuse worker-resident per-node memo cache across runs (default true). */
   useNodeCache?: boolean;
   /** Pre-loaded `nucleation` WASM module (optional; auto-loaded if omitted). */
@@ -132,6 +144,10 @@ export interface FlowRunStats {
   totalMs: number;
   nodeCount: number;
   hash: string;
+  /** True when execution used an AOT pre-compiled `.flow` artifact (0ms graph fold/sucrase). */
+  aotHit: boolean;
+  /** Number of unreachable/dead nodes eliminated by release-profile DCE. */
+  prunedNodes: number;
 }
 
 export interface FlowRunResult {
@@ -158,15 +174,26 @@ export function isFlowZipBytes(bytes: Uint8Array): boolean {
   );
 }
 
+/** Non-mutating WeakMap associating unpacked `.flow` objects with their embedded AOT artifact. */
+const precompiledByFlow = new WeakMap<object, PrecompiledFlowArtifact>();
+
+/** Return any embedded AOT pre-compiled artifact associated with a parsed Flow object. */
+export function getPrecompiledArtifact(flow: FlowLike): PrecompiledFlowArtifact | null {
+  return precompiledByFlow.get(flow) ?? null;
+}
+
 /**
  * Parse any Flow input (`.flow` ZIP bytes, UTF-8 JSON bytes/string, or Flow object)
  * Only format 3 documents are accepted.
  */
 export function parseFlowInput(source: FlowLike | string | Uint8Array): FlowLike {
   let raw: unknown;
+  let precompiled: PrecompiledFlowArtifact | null = null;
   if (source instanceof Uint8Array) {
     if (isFlowZipBytes(source)) {
-      raw = unpackFlowBundle(source);
+      const unpacked = unpackFlowBundleWithCompiled(source);
+      raw = unpacked.flow;
+      precompiled = unpacked.precompiled;
     } else {
       const text = new TextDecoder().decode(source);
       raw = JSON.parse(text);
@@ -175,6 +202,7 @@ export function parseFlowInput(source: FlowLike | string | Uint8Array): FlowLike
     raw = JSON.parse(source);
   } else {
     raw = source;
+    precompiled = precompiledByFlow.get(source as object) ?? null;
   }
 
   if (!raw || typeof raw !== 'object' || !Array.isArray((raw as FlowLike).nodes)) {
@@ -202,6 +230,9 @@ export function parseFlowInput(source: FlowLike | string | Uint8Array): FlowLike
         // Let compileFlow surface any detailed syntax/contract error downstream.
       }
     }
+  }
+  if (precompiled) {
+    precompiledByFlow.set(migrated, precompiled);
   }
   return migrated;
 }
@@ -334,12 +365,37 @@ export async function runFlow(
   }
 
   const flow = parseFlowInput(source);
-  const compiled = compileFlow(flow, { trace: options.trace ?? false });
-  const compiledBlock = compileBlock(compiled.source);
+  const wantTrace = options.trace ?? false;
+  const profile: CompileProfile = options.profile ?? (wantTrace ? 'interactive' : 'release');
+  const aotCandidate =
+    !wantTrace && options.usePrecompiled !== false ? precompiledByFlow.get(flow) ?? null : null;
+  const aotHit = Boolean(
+    aotCandidate &&
+      aotCandidate.profile === profile &&
+      aotCandidate.structureHash === hashFlowStructure(flow),
+  );
+
+  let functionCode: string;
+  let defaultInputs: Record<string, unknown>;
+  let flowHash: string;
+  let prunedNodes: number;
+
+  if (aotHit && aotCandidate) {
+    functionCode = aotCandidate.functionCode;
+    defaultInputs = aotCandidate.inputs;
+    flowHash = aotCandidate.structureHash;
+    prunedNodes = aotCandidate.prunedNodes ?? 0;
+  } else {
+    const compiled = compileFlow(flow, { trace: wantTrace, profile });
+    functionCode = compiled.functionCode;
+    defaultInputs = compiled.inputs;
+    flowHash = compiled.hash;
+    prunedNodes = compiled.prunedNodes;
+  }
   const tCompile = performance.now();
 
   // Merge flow defaults with caller overrides (matching by contract name, label, or node id).
-  const mergedInputs: Record<string, unknown> = { ...compiled.inputs };
+  const mergedInputs: Record<string, unknown> = { ...defaultInputs };
   const inputContract = getFlowContract(flow as any).fields;
   const byName = new Map(inputContract.map((f) => [f.name, f]));
   const byId = new Map(inputContract.map((f) => [f.nodeId, f]));
@@ -358,7 +414,7 @@ export async function runFlow(
       if (
         !field &&
         (options.strictInputs ?? true) &&
-        !Object.prototype.hasOwnProperty.call(compiled.inputs, key)
+        !Object.prototype.hasOwnProperty.call(defaultInputs, key)
       ) {
         const known = [...byName.keys()].join(', ') || '(none)';
         throw new Error(`Unknown input "${key}". Available inputs: ${known}`);
@@ -401,7 +457,7 @@ export async function runFlow(
 
   let rawResult: unknown;
   try {
-    rawResult = await executeInPsychoscript(compiledBlock.functionCode, mergedInputs, providers, {
+    rawResult = await executeInPsychoscript(functionCode, mergedInputs, providers, {
       timeout: options.timeout ?? 30_000,
       signal: options.signal,
       useNodeCache: options.useNodeCache ?? true,
@@ -450,7 +506,9 @@ export async function runFlow(
       runMs: Math.round((tRun - tCompile) * 100) / 100,
       totalMs: Math.round((tRun - t0) * 100) / 100,
       nodeCount: flow.nodes.length,
-      hash: compiled.hash,
+      hash: flowHash,
+      aotHit,
+      prunedNodes,
     },
   };
 }

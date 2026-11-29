@@ -22,6 +22,7 @@ export {
   hashFlow,
   hashFlowStructure,
   FlowCompileError,
+  type CompileProfile,
   type CompiledFlow,
   type CompileFlowOptions,
   type NodeTraceEntry,

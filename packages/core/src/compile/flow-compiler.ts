@@ -71,9 +71,17 @@ export interface FlowLike {
   format?: number;
 }
 
+export type CompileProfile = 'interactive' | 'release';
+
 export interface CompiledFlow {
   /** A v2 block source running the whole graph: `function generate(inputs)`. */
   source: string;
+  /**
+   * Ready-to-run Psychoscript function expression `(async function(__inputs) { ... })`
+   * emitted directly from the already type-stripped folded graph — avoids a
+   * redundant second `sucrase` pass via `compileBlock(compiled.source)`.
+   */
+  functionCode: string;
   /** Stable content hash of everything that affects execution. */
   hash: string;
   /** Flow-level inputs (from input nodes): name → baked default. */
@@ -82,6 +90,8 @@ export interface CompiledFlow {
   outputs: string[];
   /** Execution order of code nodes (labels), for diagnostics. */
   nodeOrder: string[];
+  /** Number of unreachable/dead nodes eliminated in `release` profile. */
+  prunedNodes: number;
   /**
    * FlowType contract for the folded flow — inputs derived from the input
    * nodes' widgets, outputs from the producing ports. This is what makes a
@@ -343,6 +353,13 @@ interface CompileOptions {
   trace?: boolean;
   /** Wrap deterministic code nodes with `__node_memo` for incremental caching (defaults to `trace`). */
   memo?: boolean;
+  /**
+   * Compilation profile:
+   * - `'interactive'` (default): preserves full graph for live editor inspection/scrubbing.
+   * - `'release'`: enables dead-node elimination (DCE), constant folding for `branch`/`switch`,
+   *   and omits per-node memo/progress overhead for one-shot CLI/server/AOT execution.
+   */
+  profile?: CompileProfile;
 }
 
 export interface CompileFlowOptions {
@@ -350,6 +367,8 @@ export interface CompileFlowOptions {
   trace?: boolean;
   /** Wrap deterministic code nodes with `__node_memo` for incremental caching. Default: `trace`. */
   memo?: boolean;
+  /** Compilation profile (`'interactive'` | `'release'`). Default: `'interactive'`. */
+  profile?: CompileProfile;
 }
 
 /** One node's trace record, surfaced on `result.__trace[nodeId]`. */
@@ -371,7 +390,11 @@ export interface TracedResult {
 }
 
 export function compileFlow(flow: FlowLike, options?: CompileFlowOptions): CompiledFlow {
-  return compileGraph(flow, { trace: options?.trace, memo: options?.memo });
+  return compileGraph(flow, {
+    trace: options?.trace,
+    memo: options?.memo,
+    profile: options?.profile,
+  });
 }
 
 /**
@@ -390,7 +413,8 @@ export function compileFlow(flow: FlowLike, options?: CompileFlowOptions): Compi
 function compileBoundaryClosure(
   subgraph: GroupNodeData['subgraph'],
   boundaryPorts: BoundaryPort[],
-  boundaryOutputs: BoundaryPort[]
+  boundaryOutputs: BoundaryPort[],
+  profile: CompileProfile = 'interactive'
 ): string {
   const boundaryInputs: BoundaryInputBinding[] = boundaryPorts.map((p) => ({
     internalNodeId: p.internalNodeId,
@@ -400,7 +424,7 @@ function compileBoundaryClosure(
   }));
   const compiled = compileGraph(
     { nodes: subgraph.nodes as FlowNodeLike[], edges: subgraph.edges },
-    { boundaryInputs, boundaryOutputs }
+    { boundaryInputs, boundaryOutputs, profile }
   );
   // `compiled.source` is `<type decls>\n\n<body>`. The body always opens with
   // the fixed banner comment; slice from there so the closure carries only the
@@ -413,8 +437,8 @@ function compileBoundaryClosure(
 }
 
 /** Group node: inline its `groupInputs`/`groupOutputs` boundary subgraph. */
-function compileSubgraphClosure(data: GroupNodeData): string {
-  return compileBoundaryClosure(data.subgraph, data.groupInputs, data.groupOutputs);
+function compileSubgraphClosure(data: GroupNodeData, profile: CompileProfile = 'interactive'): string {
+  return compileBoundaryClosure(data.subgraph, data.groupInputs, data.groupOutputs, profile);
 }
 
 /**
@@ -423,8 +447,12 @@ function compileSubgraphClosure(data: GroupNodeData): string {
  * body inputs that exist) — and the Map node calls it once per list element via
  * `Promise.all(list.map(...))`.
  */
-function compileMapBodyClosure(data: MapNodeData): string {
-  return compileBoundaryClosure(data.subgraph, data.bodyInputs, data.bodyOutputs);
+function compileMapBodyClosure(data: MapNodeData, profile: CompileProfile = 'interactive'): string {
+  return compileBoundaryClosure(data.subgraph, data.bodyInputs, data.bodyOutputs, profile);
+}
+
+function wrapFoldedFunctionCode(body: string): string {
+  return `(async function (__inputs) {\nreturn await (async () => {\n${body}\nreturn await generate(__inputs);\n})();\n})`;
 }
 
 function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
@@ -432,6 +460,8 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   // without it — see CompileOptions.trace). A subgraph compile is identified by
   // the presence of boundary bindings.
   const trace = !!options.trace && !options.boundaryInputs && !options.boundaryOutputs;
+  const profile: CompileProfile = options.profile ?? 'interactive';
+  const isRelease = profile === 'release' && !trace;
   const boundaryByTarget = new Map<string, BoundaryInputBinding>();
   for (const b of options.boundaryInputs ?? []) {
     boundaryByTarget.set(`${b.internalNodeId}::${b.internalHandle ?? ''}`, b);
@@ -622,6 +652,140 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   for (const section of wiredObjectSections(flow)) {
     sectionById.set(section.id, section);
     sectionVar.set(section.id, `__sec_${sanitizeId(section.id, used)}`);
+  }
+
+  /**
+   * Static constant lookup (used by `release` profile for constant folding of
+   * `switch` selectors / `branch` conditions and dead-node elimination).
+   */
+  const resolveStaticConstant = (
+    sourceId: string
+  ): { known: true; value: unknown } | { known: false } => {
+    const resolved = resolveThroughViewers(sourceId);
+    const real = resolved?.node;
+    if (!real) return { known: false };
+    const n = nodes.get(real);
+    if (!n) return { known: false };
+    if (n.type === 'constant') return { known: true, value: n.data.value };
+    if (INPUT_TYPES.has(n.type) && n.data.isConstant) {
+      return { known: true, value: inputNodeDefault(n) };
+    }
+    return { known: false };
+  };
+
+  // ── release-profile dead-node elimination (DCE) ──────────────────────────
+  // Walks backwards from connected outputs (or boundary outputs) so unreachable
+  // scratch nodes, dead constant-branch subtrees, and unused assets are never
+  // compiled or executed in one-shot release / AOT runs.
+  let prunedNodes = 0;
+  let activeAssetNodes = assetNodes;
+  let activeConstantNodes = constantNodes;
+  const liveOrderIds = new Set<string>(order);
+  if (
+    isRelease &&
+    ((options.boundaryOutputs && options.boundaryOutputs.length > 0) ||
+      outputNodes.some((o) => flow.edges.some((e) => e.target === o.id)))
+  ) {
+    const liveIds = new Set<string>();
+    const queue: string[] = [];
+    const enqueueSource = (srcId: string) => {
+      if (sectionById.has(srcId)) {
+        if (!liveIds.has(srcId)) {
+          liveIds.add(srcId);
+          for (const ref of sectionById.get(srcId)!.items) {
+            if (!liveIds.has(ref.field)) {
+              liveIds.add(ref.field);
+              queue.push(ref.field);
+            }
+          }
+        }
+        return;
+      }
+      const real = resolveThroughViewers(srcId)?.node;
+      if (real && !liveIds.has(real)) {
+        liveIds.add(real);
+        queue.push(real);
+      }
+    };
+
+    if (options.boundaryOutputs) {
+      for (const p of options.boundaryOutputs) enqueueSource(p.internalNodeId);
+    } else {
+      for (const out of outputNodes) {
+        const edge = flow.edges.find((e) => e.target === out.id);
+        if (edge) enqueueSource(edge.source);
+      }
+    }
+
+    while (queue.length > 0) {
+      const id = queue.pop()!;
+      const n = nodes.get(id);
+      if (!n) continue;
+
+      // Constant-folded switch: only keep the selector + selected case edge!
+      if (n.type === 'switch') {
+        const selEdge = flow.edges.find(
+          (e) => e.target === id && (e.targetHandle ?? '') === 'selector'
+        );
+        const c = selEdge ? resolveStaticConstant(selEdge.source) : { known: true as const, value: 0 };
+        if (c.known && typeof c.value === 'number' && Number.isFinite(c.value)) {
+          const idx = Math.trunc(c.value);
+          const count = switchCaseCount(n);
+          const chosenHandle = idx >= 0 && idx < count ? `case${idx}` : 'default';
+          const chosenEdge = flow.edges.find(
+            (e) => e.target === id && (e.targetHandle ?? '') === chosenHandle
+          );
+          if (chosenEdge) enqueueSource(chosenEdge.source);
+          continue;
+        }
+      }
+
+      // Constant-folded branch: only keep the taken branch's input edges!
+      if (n.type === 'branch' && isBranchNodeData(n.data)) {
+        const bdata = n.data as BranchNodeData;
+        const condEdge = flow.edges.find(
+          (e) => e.target === id && ((e.targetHandle ?? '') === 'condition' || (e.targetHandle ?? '') === 'cond')
+        );
+        const c = condEdge
+          ? resolveStaticConstant(condEdge.source)
+          : boundaryByTarget.has(`${id}::condition`)
+            ? { known: false as const }
+            : { known: true as const, value: false };
+        if (c.known) {
+          const ports = c.value
+            ? bdata.branchInputs
+            : (bdata.elseInputs ?? bdata.branchInputs);
+          for (const port of ports) {
+            const edge = flow.edges.find(
+              (e) => e.target === id && (e.targetHandle ?? '') === port.name
+            );
+            if (edge) enqueueSource(edge.source);
+          }
+          continue;
+        }
+      }
+
+      for (const edge of flow.edges) {
+        if (edge.target === id) enqueueSource(edge.source);
+      }
+    }
+
+    const beforeLen = order.length;
+    liveOrderIds.clear();
+    for (let i = order.length - 1; i >= 0; i--) {
+      if (!liveIds.has(order[i])) {
+        order.splice(i, 1);
+      } else {
+        liveOrderIds.add(order[i]);
+      }
+    }
+    for (let w = waves.length - 1; w >= 0; w--) {
+      waves[w] = waves[w].filter((id) => liveOrderIds.has(id));
+      if (waves[w].length === 0) waves.splice(w, 1);
+    }
+    activeAssetNodes = assetNodes.filter((n) => liveIds.has(n.id));
+    activeConstantNodes = constantNodes.filter((n) => liveIds.has(n.id));
+    prunedNodes = beforeLen - order.length;
   }
 
   /**
@@ -860,10 +1024,10 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   lines.push('');
 
   // ── bundled assets, baked as self-contained literals ────────────────────
-  if (assetNodes.length) {
+  if (activeAssetNodes.length) {
     lines.push(BASE64_DECODER_SOURCE);
     lines.push('');
-    for (const node of assetNodes) {
+    for (const node of activeAssetNodes) {
       const asset = node.data as unknown as AssetNodeData;
       lines.push(`// ── asset: ${node.data.label || asset.name || node.id} ──`);
       if (asset.assetKind === 'image') {
@@ -892,8 +1056,8 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   }
 
   // ── constant nodes, baked as plain literals ─────────────────────────────
-  if (constantNodes.length) {
-    for (const node of constantNodes) {
+  if (activeConstantNodes.length) {
+    for (const node of activeConstantNodes) {
       lines.push(
         `const ${constantVar.get(node.id)} = ${literal(node.data.value)}; // const: ${node.data.label || node.id}`
       );
@@ -989,7 +1153,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
   lines.push('');
 
   const memoEnabled =
-    !options.boundaryInputs && !options.boundaryOutputs && (options.memo ?? trace);
+    !options.boundaryInputs && !options.boundaryOutputs && (options.memo ?? (trace && !isRelease));
   const NONDETERMINISTIC_RE = /\b(Math\.random|Date\.now|Schemati\.)\b/;
 
   interface WaveBinding {
@@ -1049,7 +1213,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     // ── group: inline the nested subgraph as an awaited async closure ──────
     if (node.type === 'group' && isGroupNodeData(node.data)) {
       const gdata = node.data as GroupNodeData;
-      const closure = compileSubgraphClosure(gdata);
+      const closure = compileSubgraphClosure(gdata, profile);
       const argEntries: string[] = [];
       for (const port of gdata.groupInputs) {
         const edge = flow.edges.find(
@@ -1081,9 +1245,30 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
         const boundary = boundaryExprFor(id, handle);
         return boundary ?? null;
       };
+      const count = switchCaseCount(node);
+      if (isRelease) {
+        const selEdge = flow.edges.find(
+          (e) => e.target === id && (e.targetHandle ?? '') === 'selector'
+        );
+        const c = selEdge
+          ? resolveStaticConstant(selEdge.source)
+          : boundaryExprFor(id, 'selector')
+            ? { known: false as const }
+            : { known: true as const, value: 0 };
+        if (c.known && typeof c.value === 'number' && Number.isFinite(c.value)) {
+          const idx = Math.trunc(c.value);
+          const chosen = idx >= 0 && idx < count ? (exprFor(`case${idx}`) ?? 'undefined') : (exprFor('default') ?? 'undefined');
+          return {
+            id,
+            varName: switchVar.get(id)!,
+            expr: chosen,
+            awaited: false,
+            comment: `  // switch (folded -> ${idx}): ${node.data.label || id}`,
+          };
+        }
+      }
       const selExpr = exprFor('selector') ?? '0';
       const defaultExpr = exprFor('default') ?? 'undefined';
-      const count = switchCaseCount(node);
       let ternary = defaultExpr;
       for (let i = count - 1; i >= 0; i--) {
         const caseExpr = exprFor(`case${i}`) ?? 'undefined';
@@ -1101,7 +1286,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     // ── map: iterate the BODY subgraph over a `list` input ──────────────────
     if (node.type === 'map' && isMapNodeData(node.data)) {
       const mdata = node.data as MapNodeData;
-      const closure = compileMapBodyClosure(mdata);
+      const closure = compileMapBodyClosure(mdata, profile);
       const listEdge = flow.edges.find(
         (e) => e.target === id && (e.targetHandle ?? '') === 'list'
       );
@@ -1154,17 +1339,61 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
         return `{ ${entries.join(', ')} }`;
       };
 
-      const thenClosure = compileBoundaryClosure(bdata.thenSubgraph, bdata.branchInputs, bdata.thenOutputs);
-      const thenArgs = buildBranchArgs(bdata.branchInputs);
       const hasElse =
         !!bdata.elseSubgraph &&
         Array.isArray(bdata.elseSubgraph.nodes) &&
         bdata.elseSubgraph.nodes.length > 0;
+
+      if (isRelease) {
+        const c = condEdge
+          ? resolveStaticConstant(condEdge.source)
+          : boundaryExprFor(id, 'condition')
+            ? { known: false as const }
+            : { known: true as const, value: false };
+        if (c.known) {
+          if (c.value) {
+            const thenClosure = compileBoundaryClosure(bdata.thenSubgraph, bdata.branchInputs, bdata.thenOutputs, profile);
+            return {
+              id,
+              varName: branchVar.get(id)!,
+              expr: `(${thenClosure})(${buildBranchArgs(bdata.branchInputs)})`,
+              awaited: true,
+              comment: `  // branch (folded -> then): ${node.data.label || id}`,
+            };
+          }
+          if (hasElse) {
+            const elseClosure = compileBoundaryClosure(
+              bdata.elseSubgraph!,
+              bdata.elseInputs ?? bdata.branchInputs,
+              bdata.elseOutputs ?? bdata.thenOutputs,
+              profile
+            );
+            return {
+              id,
+              varName: branchVar.get(id)!,
+              expr: `(${elseClosure})(${buildBranchArgs(bdata.elseInputs ?? bdata.branchInputs)})`,
+              awaited: true,
+              comment: `  // branch (folded -> else): ${node.data.label || id}`,
+            };
+          }
+          return {
+            id,
+            varName: branchVar.get(id)!,
+            expr: 'undefined',
+            awaited: false,
+            comment: `  // branch (folded -> empty else): ${node.data.label || id}`,
+          };
+        }
+      }
+
+      const thenClosure = compileBoundaryClosure(bdata.thenSubgraph, bdata.branchInputs, bdata.thenOutputs, profile);
+      const thenArgs = buildBranchArgs(bdata.branchInputs);
       const elseExpr = hasElse
         ? `(${compileBoundaryClosure(
             bdata.elseSubgraph!,
             bdata.elseInputs ?? bdata.branchInputs,
-            bdata.elseOutputs ?? bdata.thenOutputs
+            bdata.elseOutputs ?? bdata.thenOutputs,
+            profile
           )})(${buildBranchArgs(bdata.elseInputs ?? bdata.branchInputs)})`
         : 'undefined';
 
@@ -1181,7 +1410,7 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     // ── repeat: iterative reduce/loop over a body subgraph ──────────────────
     if (node.type === 'repeat' && isRepeatNodeData(node.data)) {
       const rdata = node.data as RepeatNodeData;
-      const closure = compileBoundaryClosure(rdata.subgraph, rdata.bodyInputs, rdata.bodyOutputs);
+      const closure = compileBoundaryClosure(rdata.subgraph, rdata.bodyInputs, rdata.bodyOutputs, profile);
       const initEdge = flow.edges.find(
         (e) => e.target === id && ((e.targetHandle ?? '') === 'initial' || (e.targetHandle ?? '') === 'state')
       );
@@ -1298,7 +1527,9 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       expr = `(typeof __node_memo === "function" ? __node_memo(${literal(id)}, ${literal(codeHash)}, ${memoInputExpr}, () => ${rawCall}) : ${rawCall})`;
     }
 
-    const progressLine = `  Progress.report(${Math.round((codeIndex / Math.max(codeOrderCount, 1)) * 100)}, ${literal(node.data.label || id)});`;
+    const progressLine = isRelease
+      ? undefined
+      : `  Progress.report(${Math.round((codeIndex / Math.max(codeOrderCount, 1)) * 100)}, ${literal(node.data.label || id)});`;
     codeIndex++;
 
     return {
@@ -1368,15 +1599,18 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
       subContract.outputs[port.name] =
         port.type ?? sourceType(port.internalNodeId, port.internalHandle);
     }
-    lines.push('  Progress.report(100, "done");');
+    if (!isRelease) lines.push('  Progress.report(100, "done");');
     lines.push(`  return { ${outputEntries.join(', ')} };`);
     lines.push('}');
+    const subBody = lines.join('\n');
     return {
-      source: `${contractToTypeScript(subContract)}\n\n${lines.join('\n')}`,
+      source: `${contractToTypeScript(subContract)}\n\n${subBody}`,
+      functionCode: wrapFoldedFunctionCode(subBody),
       hash: hashFlow(flow),
       inputs: {},
       outputs,
       nodeOrder: order.map((id) => nodes.get(id)!.data.label || id),
+      prunedNodes,
       contract: subContract,
     };
   }
@@ -1473,15 +1707,18 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     }
   }
 
+  const topBody = lines.join('\n');
   return {
     // Type declarations first: the folded source is a canonical v2 block, so
     // the parser (and therefore module insertion / the workbench) can derive
     // the full contract — widgets, defaults and all — from the code alone.
-    source: `${contractToTypeScript(contract)}\n\n${lines.join('\n')}`,
+    source: `${contractToTypeScript(contract)}\n\n${topBody}`,
+    functionCode: wrapFoldedFunctionCode(topBody),
     hash: hashFlow(flow),
     inputs: flowInputs,
     outputs,
     nodeOrder: order.map((id) => nodes.get(id)!.data.label || id),
+    prunedNodes,
     contract,
   };
 }

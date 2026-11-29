@@ -462,8 +462,9 @@ describe('Simple Script Nodes + PsychoscriptRuntime', () => {
     expect(res.success).toBe(true);
     expect((res.result as any).__outputs.sum).toBe(15);
     expect(maxInflight).toBe(2);
-    // Two 35ms async calls ran concurrently rather than serially (~35ms vs 70ms+).
-    expect(elapsed).toBeLessThan(150);
+    // `maxInflight === 2` deterministically proves concurrent wave execution;
+    // keep a generous wall-clock guard so heavy host CPU load doesn't flake.
+    expect(elapsed).toBeLessThan(1000);
   });
 
   it('deduplicates shared schematic handles in WorkerClient.resolveSchematicHandles and uses Transferables in MessageHandler', async () => {

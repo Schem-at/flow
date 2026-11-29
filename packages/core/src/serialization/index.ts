@@ -20,5 +20,8 @@ export {
   readZipArchive,
   packFlowBundle,
   unpackFlowBundle,
+  unpackFlowBundleWithCompiled,
   type ZipEntryInput,
+  type PrecompiledFlowArtifact,
+  type PackFlowBundleOptions,
 } from './bundle.js';

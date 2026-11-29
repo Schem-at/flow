@@ -17,6 +17,10 @@
       "types": "./dist/node.d.ts",
       "import": "./dist/node.js"
     },
+    "./parallel": {
+      "types": "./dist/parallel.d.ts",
+      "import": "./dist/parallel.js"
+    },
     "./bundle": {
       "import": "./dist/flow-runtime.bundle.mjs"
     }

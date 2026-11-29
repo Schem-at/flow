@@ -17,6 +17,7 @@ run('bunx', [
   'tsup',
   'src/index.ts',
   'src/node.ts',
+  'src/parallel.ts',
   '--format', 'esm',
   '--dts',
   '--clean',
@@ -76,6 +77,21 @@ if (!cliCode.startsWith('#!')) {
   writeFileSync(cliPath, `#!/usr/bin/env node\n${cliCode}`, 'utf8');
 }
 chmodSync(cliPath, 0o755);
+
+// 3b. Build self-contained multi-core worker bundle (`dist/parallel.worker.mjs`)
+const workerRes = await Bun.build({
+  entrypoints: [resolve(root, 'src/parallel.worker.ts')],
+  outdir: dist,
+  naming: 'parallel.worker.mjs',
+  target: 'node',
+  format: 'esm',
+  minify: true,
+  plugins: [externalBareNucleation],
+});
+if (!workerRes.success) {
+  console.error(workerRes.logs);
+  process.exit(1);
+}
 
 // 4. Stage vendored nucleation WASM runtime alongside dist/flow-cli.mjs so the
 // standalone CLI runs from any working directory with zero node_modules.

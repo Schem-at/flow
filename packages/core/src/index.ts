@@ -51,6 +51,7 @@ export {
   type CompiledBlock,
   type CompileOptions,
   type ExtractedScriptContract,
+  type CompileProfile,
   type CompiledFlow,
   type CompileFlowOptions,
   type NodeTraceEntry,
@@ -86,12 +87,15 @@ export {
   readZipArchive,
   packFlowBundle,
   unpackFlowBundle,
+  unpackFlowBundleWithCompiled,
   type FlowWireKind,
   type FlowWireMeta,
   type FlowWireRef,
   type FlowWireBlob,
   type SchematicExportFormat,
   type ZipEntryInput,
+  type PrecompiledFlowArtifact,
+  type PackFlowBundleOptions,
 } from './serialization/index.js';
 
 // Flow assets (binary payloads bundled inside flows via asset nodes)

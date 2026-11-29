@@ -13,10 +13,37 @@
  *   2. Multi-file `.zip` exports (`createZipArchive`) for `export` nodes & CLI.
  */
 
-import type { FlowLike } from '../compile/flow-compiler.js';
+import {
+  compileFlow,
+  hashFlowStructure,
+  type CompileProfile,
+  type FlowLike,
+} from '../compile/flow-compiler.js';
 import { isAssetNodeData, type AssetNodeData } from '../utils/assets.js';
 import { base64ToBytes, bytesToBase64 } from '../utils/base64.js';
 import { encodePng } from '../utils/png.js';
+
+export interface PrecompiledFlowArtifact {
+  version: 1;
+  structureHash: string;
+  profile: CompileProfile;
+  functionCode: string;
+  inputs: Record<string, unknown>;
+  outputs: string[];
+  nodeOrder: string[];
+  prunedNodes: number;
+}
+
+export interface PackFlowBundleOptions {
+  /**
+   * Embed AOT pre-compiled folded JS (`compiled.json`, keyed by `hashFlowStructure`)
+   * inside the `.flow` ZIP so cold CLI/server runs skip `compileFlow` and `sucrase`.
+   * Default: true.
+   */
+  precompile?: boolean;
+  /** Compile profile for the embedded AOT artifact. Default: `'release'`. */
+  profile?: CompileProfile;
+}
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -188,10 +215,13 @@ function shortBytesHash(bytes: Uint8Array): string {
 
 /**
  * Pack a Flow graph into a portable `.flow` ZIP bundle (`flow.json` +
- * `assets/<hash>.<ext>`). Raw RGBA image assets are automatically PNG-encoded
- * so bundles stay tiny and clean.
+ * `assets/<hash>.<ext>` + optional AOT `compiled.json`). Raw RGBA image assets
+ * are automatically PNG-encoded so bundles stay tiny and clean.
  */
-export function packFlowBundle<T extends FlowLike>(flow: T): Uint8Array {
+export function packFlowBundle<T extends FlowLike>(
+  flow: T,
+  options: PackFlowBundleOptions = {},
+): Uint8Array {
   const entries: ZipEntryInput[] = [];
   const seenAssets = new Map<string, string>(); // assetPath -> already added
 
@@ -239,6 +269,33 @@ export function packFlowBundle<T extends FlowLike>(flow: T): Uint8Array {
     }
   };
 
+  // Optional AOT pre-compilation: run on `cloned` BEFORE assets are replaced
+  // with `assetRef` stubs so derived SimpleScript contracts are persisted into
+  // `flow.json` and `structureHash` matches identically on unpack without
+  // mutating the caller's `flow` object.
+  if (options.precompile !== false) {
+    const profile: CompileProfile = options.profile ?? 'release';
+    try {
+      const compiled = compileFlow(cloned, { profile, trace: false });
+      const artifact: PrecompiledFlowArtifact = {
+        version: 1,
+        structureHash: hashFlowStructure(cloned),
+        profile,
+        functionCode: compiled.functionCode,
+        inputs: compiled.inputs,
+        outputs: compiled.outputs,
+        nodeOrder: compiled.nodeOrder,
+        prunedNodes: compiled.prunedNodes,
+      };
+      entries.push({
+        name: 'compiled.json',
+        bytes: utf8Encoder.encode(JSON.stringify(artifact)),
+      });
+    } catch {
+      // Partial / non-executable flows still pack cleanly without compiled.json.
+    }
+  }
+
   extractAssetsInGraph(cloned);
   cloned.metadata = { ...(cloned.metadata ?? {}), bundleVersion: 1 };
 
@@ -250,8 +307,13 @@ export function packFlowBundle<T extends FlowLike>(flow: T): Uint8Array {
   return createZipArchive(entries);
 }
 
-/** Unpack a `.flow` ZIP bundle back into a self-contained runnable Flow graph. */
-export function unpackFlowBundle<T extends FlowLike = FlowLike>(bundleBytes: Uint8Array): T {
+/**
+ * Unpack a `.flow` ZIP bundle into both the runnable Flow graph and any valid
+ * AOT `compiled.json` artifact embedded at pack time.
+ */
+export function unpackFlowBundleWithCompiled<T extends FlowLike = FlowLike>(
+  bundleBytes: Uint8Array,
+): { flow: T; precompiled: PrecompiledFlowArtifact | null } {
   const files = readZipArchive(bundleBytes);
   const flowBytes = files.get('flow.json');
   if (!flowBytes) {
@@ -284,5 +346,30 @@ export function unpackFlowBundle<T extends FlowLike = FlowLike>(bundleBytes: Uin
   };
 
   restoreAssetsInGraph(flow);
-  return flow;
+
+  let precompiled: PrecompiledFlowArtifact | null = null;
+  const compiledBytes = files.get('compiled.json');
+  if (compiledBytes) {
+    try {
+      const parsed = JSON.parse(utf8Decoder.decode(compiledBytes)) as PrecompiledFlowArtifact;
+      if (
+        parsed &&
+        parsed.version === 1 &&
+        typeof parsed.structureHash === 'string' &&
+        typeof parsed.functionCode === 'string' &&
+        parsed.structureHash === hashFlowStructure(flow)
+      ) {
+        precompiled = parsed;
+      }
+    } catch {
+      precompiled = null;
+    }
+  }
+
+  return { flow, precompiled };
+}
+
+/** Unpack a `.flow` ZIP bundle back into a self-contained runnable Flow graph. */
+export function unpackFlowBundle<T extends FlowLike = FlowLike>(bundleBytes: Uint8Array): T {
+  return unpackFlowBundleWithCompiled<T>(bundleBytes).flow;
 }
