@@ -11,7 +11,6 @@ import {
   type OnNodesChange,
   type OnEdgesChange,
   type OnConnect,
-  applyNodeChanges,
   applyEdgeChanges,
   addEdge,
 } from '@xyflow/react';
@@ -27,7 +26,21 @@ import type {
   GroupEdge,
   FlowField,
   FlowInterface,
+  FlowSection,
+  Graph,
 } from '@flow/core';
+import { toast } from '../lib/toast';
+import {
+  applyCanvasChanges,
+  expandSectionEdges,
+  graphOf,
+  inputSection,
+  inputSections,
+  sectionIdsIn,
+  sectionSourceType,
+  toStoredGraph,
+} from '../lib/sectionCanvas';
+import { pasteClip as pasteClipInto, type FlowClip } from '../lib/flowClipboard';
 import {
   FLOW_FORMAT,
   INPUT_NODE_TYPES,
@@ -36,6 +49,13 @@ import {
   fieldDefault,
   isFieldNode,
   normalizeInterface,
+  mergeFields,
+  unmergeSection as unmergeInterfaceSection,
+  moveField,
+  moveSection,
+  updateSection,
+  sectionOf,
+  isSectionItem,
   isTypeCompatible,
   groupNodes as deriveGroup,
   ungroup as inlineGroup,
@@ -140,6 +160,7 @@ export interface FlowNode extends Node {
 interface HistoryEntry {
   nodes: FlowNode[];
   edges: Edge[];
+  flowInterface?: FlowInterface;
   timestamp: number;
 }
 
@@ -155,6 +176,11 @@ interface FlowState {
   flowInterface: FlowInterface | undefined;
   nodes: FlowNode[];
   edges: Edge[];
+  /**
+   * Selected section cards. A card is a derived view (see lib/sectionCanvas),
+   * so its selection is kept here and never on a node.
+   */
+  selectedSectionIds: string[];
   
   // History for undo/redo
   history: HistoryEntry[];
@@ -204,6 +230,20 @@ interface FlowState {
   groupSelected: (nodeIds?: string[]) => string | null;
   /** Inline a group node's subgraph back into the parent flow. */
   ungroupNode: (groupId: string) => void;
+
+  // Interface sections (flow.interface). Each edit is one undo step; a refused
+  // edit leaves the flow untouched and shows why in a toast.
+  /** Merge input nodes into a new section. Returns its id, or null when refused. */
+  mergeIntoSection: (nodeIds: string[], label?: string) => string | null;
+  /** Dissolve a section, keeping its nodes. Refused while its object port is wired. */
+  unmergeSection: (sectionId: string) => boolean;
+  moveInterfaceField: (nodeId: string, target: { section?: string; index: number }) => boolean;
+  moveInterfaceSection: (sectionId: string, index: number) => boolean;
+  updateInterfaceSection: (sectionId: string, patch: Partial<Omit<FlowSection, 'id' | 'items'>>) => boolean;
+  /** Take a field out of its section, to the top level right after it. */
+  removeFromSection: (nodeId: string) => boolean;
+  /** Paste a clip (lib/flowClipboard) as new nodes and new sections. */
+  pasteClip: (clip: FlowClip) => void;
   
   // Execution cache
   setNodeExecutionStatus: (nodeId: string, status: NodeExecutionStatus, output?: unknown, error?: ExecutionError, executionTime?: number) => void;
@@ -297,11 +337,36 @@ function getDownstreamNodes(nodeId: string, edges: Edge[]): Set<string> {
 /**
  * Deep clone nodes and edges for history
  */
-function cloneFlowState(nodes: FlowNode[], edges: Edge[]): { nodes: FlowNode[]; edges: Edge[] } {
+function cloneFlowState(nodes: FlowNode[], edges: Edge[], flowInterface?: FlowInterface): Omit<HistoryEntry, 'timestamp'> {
   return {
     nodes: JSON.parse(JSON.stringify(nodes)),
     edges: JSON.parse(JSON.stringify(edges)),
+    flowInterface: flowInterface ? JSON.parse(JSON.stringify(flowInterface)) : undefined,
   };
+}
+
+/**
+ * The interface and edges after nodes were removed: references to the removed
+ * nodes leave the interface, and a section left empty takes the wires from
+ * its object port with it (nothing is left to carry them).
+ */
+function settleInterface(flowInterface: FlowInterface | undefined, nodes: FlowNode[], edges: Edge[]): { flowInterface: FlowInterface | undefined; edges: Edge[] } {
+  if (!flowInterface) return { flowInterface, edges };
+  const next = normalizeInterface({ nodes, edges, interface: flowInterface });
+  const live = new Set(sectionIdsIn(next));
+  const dead = new Set(sectionIdsIn(flowInterface).filter((id) => !live.has(id)));
+  return { flowInterface: next, edges: dead.size ? edges.filter((edge) => !dead.has(edge.source)) : edges };
+}
+
+/** The selected node ids, with each selected section card standing for its member nodes. */
+export function selectedNodeIds(state: Pick<FlowState, 'nodes' | 'edges' | 'flowInterface' | 'selectedSectionIds'>): string[] {
+  const ids = new Set(state.nodes.filter((n) => n.selected).map((n) => n.id));
+  if (state.selectedSectionIds.length) {
+    for (const section of inputSections(state)) {
+      if (state.selectedSectionIds.includes(section.id)) for (const ref of section.items) ids.add(ref.field);
+    }
+  }
+  return state.nodes.filter((n) => ids.has(n.id)).map((n) => n.id);
 }
 
 // ============================================================================
@@ -311,7 +376,27 @@ function cloneFlowState(nodes: FlowNode[], edges: Edge[]): { nodes: FlowNode[]; 
 const initialNodes: FlowNode[] = [];
 const initialEdges: Edge[] = [];
 
-export const useFlowStore = create<FlowState>((set, get) => ({
+export const useFlowStore = create<FlowState>((set, get) => {
+  /**
+   * One edit of the interface through a core function. A thrown Error is the
+   * core refusing the edit: its message is shown and nothing changes.
+   */
+  const editInterface = (compute: (graph: Graph) => FlowInterface): boolean => {
+    const state = get();
+    let next: FlowInterface;
+    try {
+      next = compute(graphOf(state));
+    } catch (error) {
+      toast((error as Error).message, 'error');
+      return false;
+    }
+    if (!state.isUndoRedoing) get().pushHistory();
+    const live = new Set(sectionIdsIn(next));
+    set({ flowInterface: next, selectedSectionIds: state.selectedSectionIds.filter((id) => live.has(id)) });
+    return true;
+  };
+
+  return {
   // Initial state
   flowId: null,
   flowName: 'Untitled Tool',
@@ -320,6 +405,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   flowInterface: undefined,
   nodes: initialNodes,
   edges: initialEdges,
+  selectedSectionIds: [],
   
   // History state
   history: [],
@@ -390,8 +476,9 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     }
     
     // Second pass: Add all downstream nodes from stale nodes
+    const edges = expandSectionEdges(state);
     for (const nodeId of Array.from(staleIds)) {
-      const downstream = getDownstreamNodes(nodeId, state.edges);
+      const downstream = getDownstreamNodes(nodeId, edges);
       for (const downId of downstream) {
         staleIds.add(downId);
       }
@@ -424,7 +511,10 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const state = get();
     
     // Check if this is a structural change that should be recorded
-    const hasStructuralChange = changes.some(
+    // Changes come from the projected canvas (lib/sectionCanvas): they are
+    // mapped back onto stored nodes, so a derived section card never lands here.
+    const routed = applyCanvasChanges(changes, state);
+    const hasStructuralChange = routed.applied.some(
       c => c.type === 'remove' || c.type === 'add'
     );
     
@@ -435,8 +525,11 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       get().pushHistory();
     }
     
+    const removed = routed.applied.some(c => c.type === 'remove');
     set({
-      nodes: applyNodeChanges(changes, state.nodes),
+      nodes: routed.nodes,
+      selectedSectionIds: routed.selectedSectionIds,
+      ...(removed ? settleInterface(state.flowInterface, routed.nodes, state.edges) : {}),
     });
   },
   
@@ -466,7 +559,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     ): FlowType | null => {
       if (!nodeId) return null;
       const node = state.nodes.find((n) => n.id === nodeId);
-      if (!node) return null;
+      // A section's object port: an object of its member fields.
+      if (!node) return direction === 'source' ? sectionSourceType(state, nodeId) : null;
       const data = node.data as Record<string, unknown>;
       const contract = data.contract as BlockContract | undefined;
       if (contract && handle) {
@@ -611,6 +705,13 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   deleteNode: (nodeId) => {
     const state = get();
+
+    if (!state.nodes.some((node) => node.id === nodeId)) {
+      // A section card is a view of its members: deleting it unmerges the
+      // section and keeps the nodes.
+      if (inputSection(state, nodeId)) get().unmergeSection(nodeId);
+      return;
+    }
     
     // Record history before deleting
     if (!state.isUndoRedoing) {
@@ -620,11 +721,13 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     const newCache = { ...state.nodeCache };
     delete newCache[nodeId];
     
+    const nodes = state.nodes.filter((node) => node.id !== nodeId);
+    const edges = state.edges.filter(
+      (edge) => edge.source !== nodeId && edge.target !== nodeId
+    );
     set({
-      nodes: state.nodes.filter((node) => node.id !== nodeId),
-      edges: state.edges.filter(
-        (edge) => edge.source !== nodeId && edge.target !== nodeId
-      ),
+      nodes,
+      ...settleInterface(state.flowInterface, nodes, edges),
       selectedNodeId: state.selectedNodeId === nodeId ? null : state.selectedNodeId,
       nodeCache: newCache,
     });
@@ -637,18 +740,39 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   // ── Group meta-node ───────────────────────────────────────────
   groupSelected: (nodeIds) => {
     const state = get();
+    const byId = new Map(state.nodes.map((n) => [n.id, n]));
+    const sections = inputSections(state);
+    // A section card stands for its member nodes.
+    const expand = (id: string) => (byId.has(id) ? [id] : sections.find((s) => s.id === id)?.items.map((r) => r.field) ?? []);
     // Resolve the selection: explicit ids → React Flow `selected` → single sel.
-    let ids = nodeIds && nodeIds.length ? nodeIds : state.nodes.filter((n) => n.selected).map((n) => n.id);
-    if (ids.length === 0 && state.selectedNodeId) ids = [state.selectedNodeId];
+    let ids = nodeIds && nodeIds.length ? nodeIds.flatMap(expand) : selectedNodeIds(state);
+    if (ids.length === 0 && state.selectedNodeId) ids = expand(state.selectedNodeId);
+    ids = [...new Set(ids)];
     // Need at least 2 nodes to be a meaningful group (1 is allowed but odd).
     if (ids.length === 0) return null;
 
-    const byId = new Map(state.nodes.map((n) => [n.id, n]));
+    // Two or more inputs and nothing else: they merge into a section of the
+    // interface. No node is created, so the inputs keep their own ports.
+    if (ids.length >= 2 && ids.every((id) => isFieldNode(byId.get(id)))) {
+      const current = sections.find((s) => s.items.some((r) => r.field === ids[0]));
+      if (current && current.items.length === ids.length && current.items.every((r) => ids.includes(r.field))) return current.id;
+      return get().mergeIntoSection(ids);
+    }
+
+    // A group node takes its nodes out of the flow. A section that would lose
+    // every member this way cannot keep the wires from its object port.
+    const taken = new Set(ids);
+    for (const section of sections) {
+      if (section.items.every((r) => taken.has(r.field)) && state.edges.some((e) => e.source === section.id)) {
+        toast(`Group "${section.label}" has wires from its object port. Remove them, or unmerge it, before grouping its inputs with other nodes.`, 'error');
+        return null;
+      }
+    }
 
     // Producing-port FlowType resolver, so boundary ports carry real types.
     const typeOf = (sourceId: string, handle: string | null | undefined): FlowType => {
       const node = byId.get(sourceId);
-      if (!node) return { kind: 'unknown' };
+      if (!node) return sectionSourceType(state, sourceId) ?? { kind: 'unknown' };
       const contract = node.data.contract;
       if (contract) {
         const keys = Object.keys(contract.outputs);
@@ -699,9 +823,11 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     for (const id of ids) delete newCache[id];
     newCache[groupId] = { status: 'idle' };
 
+    const groupedNodes = [...surviving.map((n) => ({ ...n, selected: false })), newGroup];
     set({
-      nodes: [...surviving.map((n) => ({ ...n, selected: false })), newGroup],
-      edges: result.edges as unknown as Edge[],
+      nodes: groupedNodes,
+      ...settleInterface(state.flowInterface, groupedNodes, result.edges as unknown as Edge[]),
+      selectedSectionIds: [],
       selectedNodeId: groupId,
       nodeCache: newCache,
     });
@@ -757,6 +883,71 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     });
   },
 
+  // ── Interface sections ────────────────────────────────────────
+  mergeIntoSection: (nodeIds, label) => {
+    const before = new Set(sectionIdsIn(get().flowInterface));
+    if (!editInterface((graph) => mergeFields(graph, nodeIds, label))) return null;
+    const created = sectionIdsIn(get().flowInterface).find((id) => !before.has(id)) ?? null;
+    if (created) {
+      // The new card is what is selected now, in place of the nodes it holds.
+      set((state) => ({
+        nodes: state.nodes.map((n) => (n.selected ? { ...n, selected: false } : n)),
+        selectedSectionIds: [created],
+        selectedNodeId: created,
+      }));
+    }
+    return created;
+  },
+
+  unmergeSection: (sectionId) => {
+    if (!editInterface((graph) => unmergeInterfaceSection(graph, sectionId))) return false;
+    if (get().selectedNodeId === sectionId) set({ selectedNodeId: null });
+    return true;
+  },
+
+  moveInterfaceField: (nodeId, target) => editInterface((graph) => moveField(graph, nodeId, target)),
+
+  moveInterfaceSection: (sectionId, index) => editInterface((graph) => moveSection(graph, sectionId, index)),
+
+  updateInterfaceSection: (sectionId, patch) => editInterface((graph) => updateSection(graph, sectionId, patch)),
+
+  removeFromSection: (nodeId) => editInterface((graph) => {
+    const iface = normalizeInterface(graph);
+    const section = sectionOf(iface, nodeId);
+    if (!section) throw new Error('This input is not in a group.');
+    const kind = iface.inputs.some((item) => isSectionItem(item) && item.section.id === section.id) ? 'inputs' : 'outputs';
+    const at = iface[kind].findIndex((item) => isSectionItem(item) && item.section.id === section.id);
+    // Right after its section; in the section's own place when it was the last member.
+    return moveField(graph, nodeId, { index: section.items.length > 1 ? at + 1 : at });
+  }),
+
+  pasteClip: (clip) => {
+    const state = get();
+    let pasted: ReturnType<typeof pasteClipInto>;
+    try {
+      pasted = pasteClipInto(clip, state);
+    } catch (error) {
+      toast((error as Error).message, 'error');
+      return;
+    }
+    if (!state.isUndoRedoing) get().pushHistory();
+    const inSection = new Set(
+      inputSections({ nodes: pasted.nodes, edges: pasted.edges, flowInterface: pasted.flowInterface })
+        .filter((s) => pasted.sectionIds.includes(s.id))
+        .flatMap((s) => s.items.map((r) => r.field)),
+    );
+    const nodeCache = { ...state.nodeCache };
+    for (const id of pasted.nodeIds) nodeCache[id] = { status: 'idle' };
+    set({
+      // A pasted section is selected as its card, not as its members.
+      nodes: pasted.nodes.map((n) => (inSection.has(n.id) ? { ...n, selected: false } : n)),
+      edges: pasted.edges,
+      flowInterface: pasted.flowInterface,
+      selectedSectionIds: pasted.sectionIds,
+      nodeCache,
+    });
+  },
+
   // Execution cache
   setNodeExecutionStatus: (nodeId, status, output, error, executionTime) => {
     set({
@@ -790,7 +981,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   
   invalidateNode: (nodeId) => {
     const state = get();
-    const downstream = getDownstreamNodes(nodeId, state.edges);
+    const downstream = getDownstreamNodes(nodeId, expandSectionEdges(state));
     
     const newCache = { ...state.nodeCache };
     
@@ -813,7 +1004,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
   
   invalidateDownstream: (nodeId) => {
     const state = get();
-    const downstream = getDownstreamNodes(nodeId, state.edges);
+    const downstream = getDownstreamNodes(nodeId, expandSectionEdges(state));
     
     const newCache = { ...state.nodeCache };
     
@@ -898,6 +1089,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
         targetHandle: nodeTypes.get(edge.target) === 'output' ? 'input' : edge.targetHandle,
       })),
       nodeCache: newCache,
+      selectedSectionIds: [],
       executionLogs: [],
       // Clear history when loading a new flow
       history: [],
@@ -907,29 +1099,16 @@ export const useFlowStore = create<FlowState>((set, get) => ({
 
   exportFlow: () => {
     const state = get();
-    const nodes = state.nodes.map((node) => ({
-      id: node.id,
-      type: node.type as NodeData['type'],
-      position: node.position,
-      data: node.data as NodeData['data'],
-    }));
-    const edges = state.edges.map((edge) => ({
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      sourceHandle: edge.sourceHandle ?? undefined,
-      targetHandle: edge.targetHandle ?? undefined,
-    }));
+    // The stored document: stored nodes only, never a derived section card.
+    const stored = toStoredGraph(state);
     return {
       format: FLOW_FORMAT,
       id: state.flowId || uuid(),
       name: state.flowName,
       version: state.flowVersion,
       metadata: state.flowMetadata,
-      nodes,
-      edges,
-      // Written consistent with the nodes; a flow that never had an interface stays without one.
-      ...(state.flowInterface ? { interface: normalizeInterface({ nodes, edges, interface: state.flowInterface }) } : {}),
+      // The interface is written consistent with the nodes; a flow that never had one stays without one.
+      ...stored,
       createdAt: Date.now(),
     };
   },
@@ -943,6 +1122,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
       flowInterface: undefined,
       nodes: [],
       edges: [],
+      selectedSectionIds: [],
       nodeCache: {},
       selectedNodeId: null,
       executionLogs: [],
@@ -966,7 +1146,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     if (state.isUndoRedoing) return;  // Don't record during undo/redo
     
     const entry: HistoryEntry = {
-      ...cloneFlowState(state.nodes, state.edges),
+      ...cloneFlowState(state.nodes, state.edges, state.flowInterface),
       timestamp: Date.now(),
     };
     
@@ -1002,7 +1182,7 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     // If at present, save current state first
     if (state.historyIndex === -1) {
       const currentEntry: HistoryEntry = {
-        ...cloneFlowState(state.nodes, state.edges),
+        ...cloneFlowState(state.nodes, state.edges, state.flowInterface),
         timestamp: Date.now(),
       };
       set({
@@ -1018,6 +1198,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     set({
       nodes: JSON.parse(JSON.stringify(targetEntry.nodes)),
       edges: JSON.parse(JSON.stringify(targetEntry.edges)),
+      flowInterface: targetEntry.flowInterface ? JSON.parse(JSON.stringify(targetEntry.flowInterface)) : undefined,
+      selectedSectionIds: [],
       historyIndex: currentIndex,
       isUndoRedoing: false,
     });
@@ -1043,6 +1225,8 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     set({
       nodes: JSON.parse(JSON.stringify(targetEntry.nodes)),
       edges: JSON.parse(JSON.stringify(targetEntry.edges)),
+      flowInterface: targetEntry.flowInterface ? JSON.parse(JSON.stringify(targetEntry.flowInterface)) : undefined,
+      selectedSectionIds: [],
       historyIndex: isAtPresent ? -1 : nextIndex,
       isUndoRedoing: false,
     });
@@ -1059,4 +1243,28 @@ export const useFlowStore = create<FlowState>((set, get) => ({
     // Can redo if we're in history (not at present)
     return state.historyIndex !== -1 && state.historyIndex < state.history.length - 1;
   },
-}));
+  };
+});
+
+/** "Merge inputs into group": the selected inputs become a section of the interface. */
+export function mergeSelectedInputs(): string | null {
+  const state = useFlowStore.getState();
+  let ids = selectedNodeIds(state);
+  if (!ids.length && state.selectedNodeId && state.nodes.some((n) => n.id === state.selectedNodeId)) ids = [state.selectedNodeId];
+  return state.mergeIntoSection(ids);
+}
+
+/** "Unmerge group": the selected section card, or the section of the selected input. */
+export function unmergeSelectedSection(): boolean {
+  const state = useFlowStore.getState();
+  const sections = inputSections(state);
+  const selected = selectedNodeIds(state);
+  const id = state.selectedSectionIds[0]
+    ?? sections.find((s) => s.id === state.selectedNodeId)?.id
+    ?? sections.find((s) => s.items.some((r) => selected.includes(r.field) || r.field === state.selectedNodeId))?.id;
+  if (!id) {
+    toast('Select a group, or an input inside one, to unmerge.', 'info');
+    return false;
+  }
+  return state.unmergeSection(id);
+}

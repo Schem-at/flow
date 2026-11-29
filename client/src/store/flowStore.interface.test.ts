@@ -103,12 +103,12 @@ describe('flowStore: interface and format', () => {
     });
   });
 
-  it('grouping a selection of inputs makes an ordinary group, never a form node', () => {
+  it('grouping a selection of inputs merges them into a section: no form node, no group node', () => {
     useFlowStore.getState().loadFlow(doc());
     const id = useFlowStore.getState().groupSelected(['h', 'w']);
     const types = useFlowStore.getState().nodes.map((n) => n.type);
-    expect(types).not.toContain('form');
-    expect(useFlowStore.getState().nodes.find((n) => n.id === id)?.type).toBe('group');
+    expect(types).toEqual(['input', 'input', 'input']);
+    expect(useFlowStore.getState().exportFlow().interface!.inputs[0]).toEqual({ section: { id, label: 'Group', items: [{ field: 'h' }, { field: 'w' }] } });
   });
 });
 

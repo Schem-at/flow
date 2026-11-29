@@ -4,7 +4,7 @@ import { uuid } from '../../lib/uuid';
  * Editor - Main flow editor component with execution state visualization
  */
 
-import { useCallback, useRef, useState, useEffect } from 'react';
+import { useCallback, useMemo, useRef, useState, useEffect } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { layoutWithElk } from '../../lib/layout';
 import { useQuery } from '@tanstack/react-query';
@@ -16,13 +16,13 @@ import {
   Panel,
   SelectionMode,
   type ReactFlowInstance,
+  type OnBeforeDelete,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import type { Edge } from '@xyflow/react';
 import type { CompiledFlow, TracedResult } from '@flow/core';
 import { isFieldNode, validateInputs, compileFlow, compileBlock, hashFlowStructure, FlowCompileError } from '@flow/core';
 import { type FlowNode } from '../../store/flowStore';
-import { copiedInputData, fieldNamesIn, newInputNodeData } from '../../lib/inputFields';
+import { copiedInputData, fieldNamesIn, newInputNodeData, toFieldName } from '../../lib/inputFields';
 import {
   collectFlowInputs,
   collectOutputNames,
@@ -50,7 +50,9 @@ import { useFlowStore } from '../../store/flowStore';
 import { nodeTypes } from '../nodes';
 import { edgeTypes } from '../edges';
 import { Toolbar } from './Toolbar';
-import { ToolFormPreview } from './ToolFormPreview';
+import { InterfacePanel } from './InterfacePanel';
+import { SECTION_NODE_TYPE, inputSection, projectCanvas, resolveCanvasDelete, toStoredGraph } from '../../lib/sectionCanvas';
+import { copySelection, type FlowClip } from '../../lib/flowClipboard';
 import { TopBar } from './TopBar';
 import { CodePanel } from './CodePanel';
 import { ExecutionPanel } from './ExecutionPanel';
@@ -110,7 +112,26 @@ export function Editor() {
     groupSelected,
     ungroupNode,
     flowInterface,
+    selectedSectionIds,
+    unmergeSection,
+    pasteClip,
   } = useFlowStore();
+
+  // What React Flow renders: the stored nodes plus one derived card per input
+  // section (lib/sectionCanvas). `nodes` stays the stored nodes everywhere else.
+  const canvasNodes = useMemo(
+    () => projectCanvas(nodes, flowInterface, selectedSectionIds),
+    [nodes, flowInterface, selectedSectionIds]
+  );
+
+  // Deleting a section card unmerges it and keeps its inputs; the core refuses
+  // while its object port is wired, and then nothing is removed.
+  const onBeforeDelete = useCallback<OnBeforeDelete>(async (pending) => {
+    const state = useFlowStore.getState();
+    const resolved = resolveCanvasDelete(pending, state);
+    for (const id of resolved.unmerge) state.unmergeSection(id);
+    return { nodes: resolved.nodes, edges: resolved.edges };
+  }, []);
 
   // Auto-arrange the graph into a clean left-to-right layered layout (ELK).
   const [layingOut, setLayingOut] = useState(false);
@@ -253,7 +274,7 @@ export function Editor() {
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   
   // Clipboard for copy/paste
-  const [clipboard, setClipboard] = useState<{ nodes: FlowNode[]; edges: Edge[] } | null>(null);
+  const [clipboard, setClipboard] = useState<FlowClip | null>(null);
   
   // Mobile states
   const [isMobile, setIsMobile] = useState(false);
@@ -287,7 +308,14 @@ export function Editor() {
     if (!selectedNodeId) return;
     
     const nodeToClone = nodes.find(n => n.id === selectedNodeId);
-    if (!nodeToClone) return;
+    if (!nodeToClone) {
+      // A section card: duplicate its inputs and the section around them.
+      const state = useFlowStore.getState();
+      if (!inputSection(state, selectedNodeId)) return;
+      const clip = copySelection({ ...state, nodes: state.nodes.map(n => (n.selected ? { ...n, selected: false } : n)), selectedSectionIds: [] }, selectedNodeId);
+      if (clip) pasteClip(clip);
+      return;
+    }
     
     const newId = `${nodeToClone.type}-${uuid().slice(0, 8)}`;
     const newNode: FlowNode = {
@@ -304,91 +332,23 @@ export function Editor() {
     
     addNode(newNode);
     selectNode(newId);
-  }, [selectedNodeId, nodes, addNode, selectNode]);
+  }, [selectedNodeId, nodes, addNode, selectNode, pasteClip]);
   
-  // Copy selected nodes
+  // Copy the selection. A selected section card stands for its member inputs
+  // and the section itself (lib/flowClipboard); a clip holds stored nodes only.
   const handleCopyNodes = useCallback(() => {
-    // Get all selected nodes
-    const selectedNodes = nodes.filter(n => n.selected);
-    if (selectedNodes.length === 0 && selectedNodeId) {
-      // If no multi-selection, use the single selected node
-      const node = nodes.find(n => n.id === selectedNodeId);
-      if (node) {
-        selectedNodes.push(node);
-      }
-    }
-    
-    if (selectedNodes.length === 0) return;
-    
-    // Get edges between selected nodes
-    const selectedNodeIds = new Set(selectedNodes.map(n => n.id));
-    const selectedEdges = edges.filter(
-      e => selectedNodeIds.has(e.source) && selectedNodeIds.has(e.target)
-    );
-    
-    setClipboard({ nodes: selectedNodes, edges: selectedEdges });
-    addExecutionLog(`[OK] Copied ${selectedNodes.length} node(s)`);
-  }, [nodes, edges, selectedNodeId, addExecutionLog]);
+    const clip = copySelection(useFlowStore.getState(), selectedNodeId);
+    if (!clip) return;
+    setClipboard(clip);
+    addExecutionLog(`[OK] Copied ${clip.nodes.length} node(s)`);
+  }, [selectedNodeId, addExecutionLog]);
   
-  // Paste nodes from clipboard
+  // Paste from clipboard: new nodes, new field names, new sections.
   const handlePasteNodes = useCallback(() => {
     if (!clipboard || clipboard.nodes.length === 0) return;
-    
-    // Generate ID mapping for new nodes
-    const idMap = new Map<string, string>();
-    clipboard.nodes.forEach(node => {
-      const newId = `${node.type}-${uuid().slice(0, 8)}`;
-      idMap.set(node.id, newId);
-    });
-    
-    // Offset pasted nodes by 50px
-    const offsetX = 50;
-    const offsetY = 50;
-    
-    // Create new nodes. A pasted input is a new field, so it gets a name that
-    // is free among the fields already here and the ones pasted with it.
-    const names = fieldNamesIn(nodes);
-    const newNodes: FlowNode[] = clipboard.nodes.map(node => {
-      const data = isFieldNode(node) ? copiedInputData(node.data, names) : { ...node.data };
-      if (isFieldNode(node) && data.field) names.push(data.field.name);
-      return {
-        ...node,
-        id: idMap.get(node.id)!,
-        position: {
-          x: node.position.x + offsetX,
-          y: node.position.y + offsetY,
-        },
-        data,
-        selected: true,
-      };
-    });
-    
-    // Create new edges with updated IDs
-    const newEdges: Edge[] = clipboard.edges.map(edge => ({
-      ...edge,
-      id: `edge-${uuid().slice(0, 8)}`,
-      source: idMap.get(edge.source)!,
-      target: idMap.get(edge.target)!,
-    }));
-    
-    // Deselect all existing nodes and add new ones
-    nodes.forEach(n => {
-      if (n.selected) {
-        onNodesChange([{ type: 'select', id: n.id, selected: false }]);
-      }
-    });
-    
-    // Add nodes and edges
-    newNodes.forEach(node => addNode(node));
-    newEdges.forEach(edge => onConnect({
-      source: edge.source,
-      target: edge.target,
-      sourceHandle: edge.sourceHandle || null,
-      targetHandle: edge.targetHandle || null,
-    }));
-    
-    addExecutionLog(`[OK] Pasted ${newNodes.length} node(s)`);
-  }, [clipboard, nodes, addNode, onNodesChange, onConnect, addExecutionLog]);
+    pasteClip(clipboard);
+    addExecutionLog(`[OK] Pasted ${clipboard.nodes.length} node(s)`);
+  }, [clipboard, pasteClip, addExecutionLog]);
   
   // Keyboard shortcuts for undo/redo/copy/paste
   useEffect(() => {
@@ -439,17 +399,19 @@ export function Editor() {
         if (e.shiftKey) {
           const sel = nodes.find((n) => n.selected && n.type === 'group') ??
             (selectedNodeId ? nodes.find((n) => n.id === selectedNodeId && n.type === 'group') : undefined);
+          const state = useFlowStore.getState();
+          const section = selectedSectionIds[0] ?? (inputSection(state, selectedNodeId) ? selectedNodeId : null);
           if (sel) {
             ungroupNode(sel.id);
             addExecutionLog('[OK] Ungrouped');
+          } else if (section && unmergeSection(section)) {
+            addExecutionLog('[OK] Unmerged group');
           }
         } else {
-          const selectedIds = nodes.filter((n) => n.selected).map((n) => n.id);
-          const ids = selectedIds.length ? selectedIds : selectedNodeId ? [selectedNodeId] : [];
-          if (ids.length >= 1) {
-            const gid = groupSelected(ids);
-            if (gid) addExecutionLog(`[OK] Grouped ${ids.length} node(s)`);
-          }
+          // The store resolves the selection (a section card stands for its
+          // inputs): inputs only merge into a section, anything else groups.
+          const gid = groupSelected();
+          if (gid) addExecutionLog(inputSection(useFlowStore.getState(), gid) ? '[OK] Merged inputs into a group' : '[OK] Grouped selection');
         }
       } else if (cmdKey && e.key === 'k') {
         // Show command palette
@@ -464,7 +426,7 @@ export function Editor() {
     
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [undo, redo, canUndo, canRedo, handleDuplicateNode, handleCopyNodes, handlePasteNodes, handleZoomToFit, nodes, selectedNodeId, groupSelected, ungroupNode, addExecutionLog]);
+  }, [undo, redo, canUndo, canRedo, handleDuplicateNode, handleCopyNodes, handlePasteNodes, handleZoomToFit, nodes, selectedNodeId, selectedSectionIds, groupSelected, ungroupNode, unmergeSection, addExecutionLog]);
   
   const { executeScript, workerClient } = useLocalExecutor();
 
@@ -571,6 +533,7 @@ export function Editor() {
 
       const baseName =
         (sourceNode?.type === 'input' && sourceNode.data.field?.name) ||
+        (!sourceNode && toFieldName(inputSection(state, pending.source)?.label ?? '', '')) ||
         pending.sourceHandle ||
         pending.sourceType.kind;
       let name = String(baseName);
@@ -681,7 +644,8 @@ export function Editor() {
       try {
         // An editor run starts from what is on the canvas: each field's canvas
         // value when set, else its default.
-        const flowArg = { nodes: nodes as never, edges: edges as never, interface: flowInterface };
+        // The stored document, never the projected canvas: no derived card can reach the compiler.
+        const flowArg = toStoredGraph({ nodes, edges, flowInterface });
         inputValues = validateInputs(flowArg, collectFlowInputs(nodes));
         const structKey = `${hashFlowStructure(flowArg)}:trace`;
         if (foldCacheRef.current?.key === structKey) {
@@ -928,6 +892,8 @@ export function Editor() {
   const onNodeDoubleClick = useCallback((_event: React.MouseEvent, node: { id: string; type?: string }) => {
     // First select the node
     selectNode(node.id);
+    // A section card is edited in place and in the Interface panel.
+    if (node.type === SECTION_NODE_TYPE) return;
     // Then open the appropriate editor
     setEditingNodeId(node.id);
     if (node.type === 'code') {
@@ -948,14 +914,15 @@ export function Editor() {
     
     if (event.key === 'Delete' || event.key === 'Backspace') {
       // Only delete node if not in an input element and modals are closed
-      if (selectedNodeId && !showCodeEditor && !showNodeProperties && !isInputElement) {
+      // A selected section card is not a node: React Flow's delete unmerges it (onBeforeDelete).
+      if (selectedNodeId && nodes.some(n => n.id === selectedNodeId) && !showCodeEditor && !showNodeProperties && !isInputElement) {
         deleteNode(selectedNodeId);
       }
     }
     if (event.key === 'Escape') {
       selectNode(null);
     }
-  }, [selectedNodeId, deleteNode, selectNode, showCodeEditor, showNodeProperties]);
+  }, [selectedNodeId, nodes, deleteNode, selectNode, showCodeEditor, showNodeProperties]);
 
   // Calculate cache stats - include both completed and cached nodes as "ready"
   const completedCount = Object.values(nodeCache).filter(c => c.status === 'completed' || c.status === 'cached').length;
@@ -1047,7 +1014,7 @@ export function Editor() {
       
       <div className="flex shrink-0 items-center justify-between gap-4 border-b border-white/10 bg-neutral-950 px-4 py-2 text-xs">
         <span className="text-neutral-500">{officialTool ? 'Remixing a Schemat.io tool' : 'Graph editor'}</span>
-        <div className="flex gap-4">{officialTool && <a href={`/run?tool=${encodeURIComponent(officialTool)}`} className="text-neutral-400 hover:text-white">Use original tool ↗</a>}<button aria-pressed={showToolForm} onClick={() => setShowToolForm(!showToolForm)} className="text-neutral-200 hover:text-brand-300">{showToolForm ? 'Hide form' : 'Preview form'}</button></div>
+        <div className="flex gap-4">{officialTool && <a href={`/run?tool=${encodeURIComponent(officialTool)}`} className="text-neutral-400 hover:text-white">Use original tool ↗</a>}<button aria-pressed={showToolForm} onClick={() => setShowToolForm(!showToolForm)} className="text-neutral-200 hover:text-brand-300">{showToolForm ? 'Hide interface' : 'Interface'}</button></div>
       </div>
       {officialTool && (toolLoad.loading || toolLoad.error) && <div role={toolLoad.error ? 'alert' : 'status'} className="border-b border-white/10 px-4 py-3 text-sm text-neutral-300">{toolLoad.loading ? 'Loading tool graph…' : toolLoad.error}{toolLoad.error && <button className="ml-3 underline" onClick={() => setToolLoadAttempt(n => n + 1)}>Try again</button>}</div>}
             {/* Mobile Menu Overlay */}
@@ -1188,7 +1155,7 @@ export function Editor() {
           resolve to a bounded height and its internal scroll never engages,
           stretching the whole page past 100vh. */}
       <div className="flex-1 flex relative min-h-0">
-        {showToolForm && <ToolFormPreview flow={{ nodes, edges, interface: flowInterface }} updateNode={(id, data) => useFlowStore.getState().updateNodeData(id, data)} onClose={() => setShowToolForm(false)}/>}
+        {showToolForm && <InterfacePanel onClose={() => setShowToolForm(false)}/>}
         {/* Node Toolbar - Desktop sidebar */}
         {!isMobile && <Toolbar />}
 
@@ -1204,9 +1171,10 @@ export function Editor() {
           </div>
         )}
         <ReactFlow
-          nodes={nodes}
+          nodes={canvasNodes}
           edges={edges}
           onNodesChange={onNodesChange}
+          onBeforeDelete={onBeforeDelete}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
           onInit={(instance) => {

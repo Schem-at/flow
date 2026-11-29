@@ -14,7 +14,8 @@ import {
 import { useFlowStore } from '../../store/flowStore';
 import { validateConnection } from '../../lib/utils';
 import { AlertTriangle, Zap, Database, X } from 'lucide-react';
-import { isSchematicData, isImageData, isTabularData } from '@flow/core';
+import { SECTION_HANDLE, isSchematicData, isImageData, isTabularData } from '@flow/core';
+import { sectionSourceType } from '../../lib/sectionCanvas';
 
 interface DataEdgeProps extends EdgeProps {
   sourceHandle?: string | null;
@@ -146,7 +147,10 @@ const DataEdge = memo(({
   const nodeCache = useFlowStore((state) => state.nodeCache);
   const nodes = useFlowStore((state) => state.nodes);
   const debugMode = useFlowStore((state) => state.debugMode);
-  const sourceCache = nodeCache[source];
+  // An edge from a section's object port: its source is a section of the
+  // interface, not a node. It carries an object and is ready like any input.
+  const sectionType = useFlowStore((state) => (sourceHandle === SECTION_HANDLE ? sectionSourceType(state, source) : null));
+  const sourceCache = nodeCache[source] ?? (sectionType ? { status: 'completed' as const } : undefined);
   const [showPopup, setShowPopup] = useState(false);
 
   const isReady = sourceCache?.status === 'completed' || sourceCache?.status === 'cached';
@@ -186,11 +190,11 @@ const DataEdge = memo(({
     const sourceIO = sourceNode?.data?.io;
     const targetIO = targetNode?.data?.io;
     
-    const sourcePort = sourceIO?.outputs?.[sourceHandle || 'default'];
+    const sourcePort = sectionType ? { type: 'object' as const } : sourceIO?.outputs?.[sourceHandle || 'default'];
     const targetPort = targetIO?.inputs?.[targetHandle || 'default'];
     
     return validateConnection(sourcePort, targetPort);
-  }, [nodes, source, target, sourceHandle, targetHandle]);
+  }, [nodes, source, target, sourceHandle, targetHandle, sectionType]);
 
   const hasTypeWarning = typeValidation.compatibility === 'coercible';
   const hasTypeError = typeValidation.compatibility === 'incompatible';

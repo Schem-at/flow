@@ -23,10 +23,11 @@ import {
   ScanEye,
   Boxes,
   Ungroup,
+  Rows3,
   GitFork,
   Repeat,
 } from 'lucide-react';
-import { useFlowStore, type FlowNode } from '../../store/flowStore';
+import { useFlowStore, mergeSelectedInputs, unmergeSelectedSection, type FlowNode } from '../../store/flowStore';
 import { newInputNodeData, type NewInputKind } from '../../lib/inputFields';
 import { defaultMapData } from '../../lib/makeMap';
 
@@ -45,7 +46,7 @@ interface NodeTemplate {
   /** Extra top-level node fields (e.g. zIndex for backdrops). */
   nodeProps?: Record<string, unknown>;
   /** Action commands operate on the current selection instead of adding a node. */
-  action?: 'group' | 'ungroup';
+  action?: 'group' | 'ungroup' | 'merge-inputs' | 'unmerge-section';
 }
 
 const nodeTemplates: NodeTemplate[] = [
@@ -190,7 +191,7 @@ const nodeTemplates: NodeTemplate[] = [
     type: 'group',
     label: 'Group Selection',
     Icon: Boxes,
-    description: 'Collapse selected nodes into one group node',
+    description: 'Collapse selected nodes into one group node (inputs only: merge them into a group of the form)',
     color: 'text-indigo-300',
     bg: 'bg-indigo-500/10',
     keywords: ['group', 'collapse', 'subgraph', 'merge', 'fold', 'combine', 'nest'],
@@ -205,6 +206,26 @@ const nodeTemplates: NodeTemplate[] = [
     bg: 'bg-indigo-500/10',
     keywords: ['ungroup', 'expand', 'inline', 'explode', 'unfold', 'flatten'],
     action: 'ungroup',
+  },
+  {
+    type: 'input',
+    label: 'Merge inputs into group',
+    Icon: Rows3,
+    description: 'Show the selected inputs as one group of the tool form',
+    color: 'text-brand-400',
+    bg: 'bg-brand-500/10',
+    keywords: ['merge', 'group', 'section', 'inputs', 'form', 'interface', 'combine'],
+    action: 'merge-inputs',
+  },
+  {
+    type: 'input',
+    label: 'Unmerge group',
+    Icon: Ungroup,
+    description: 'Dissolve the selected group of inputs, keeping the inputs',
+    color: 'text-brand-400',
+    bg: 'bg-brand-500/10',
+    keywords: ['unmerge', 'ungroup', 'section', 'dissolve', 'split', 'inputs'],
+    action: 'unmerge-section',
   },
   {
     type: 'switch',
@@ -346,9 +367,19 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
   const handleSelectTemplate = useCallback((template: NodeTemplate) => {
     // Action commands operate on the current selection (group / ungroup).
     if (template.action === 'group') {
-      const ids = nodes.filter((n) => n.selected).map((n) => n.id);
-      const sel = ids.length ? ids : selectedNodeId ? [selectedNodeId] : [];
-      if (sel.length) groupSelected(sel);
+      // The store resolves the selection: inputs only merge into a section of
+      // the interface, anything else collapses into a group node.
+      groupSelected();
+      onClose();
+      return;
+    }
+    if (template.action === 'merge-inputs') {
+      mergeSelectedInputs();
+      onClose();
+      return;
+    }
+    if (template.action === 'unmerge-section') {
+      unmergeSelectedSection();
       onClose();
       return;
     }

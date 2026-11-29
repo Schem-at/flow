@@ -233,7 +233,7 @@ const nodeCategories: { name: string; nodes: NodeTemplate[] }[] = [
         type: 'group',
         label: 'Group Selection',
         Icon: Boxes,
-        description: 'Collapse the selected nodes into one group',
+        description: 'Collapse the selected nodes into one group (inputs only: merge them into a group of the form)',
         color: 'text-indigo-300',
         bg: 'bg-indigo-500/10',
         border: 'border-indigo-500/20',

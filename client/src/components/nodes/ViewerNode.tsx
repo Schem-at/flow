@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { downloadText, filenameForOutput } from '../../lib/downloadFile';
 import { useFlowStore } from '../../store/flowStore';
+import { sectionSourceType } from '../../lib/sectionCanvas';
 import { useShallow } from 'zustand/react/shallow';
 import { NodeContextMenu, NodeContextMenuItem } from './NodeContextMenu';
 import {
@@ -495,6 +496,8 @@ const ViewerNode = memo(({ id, data, selected, width, height }: NodeProps & { da
     let upstreamType: FlowType | null = null;
     if (inputEdge) {
       const sourceNode = state.nodes.find(n => n.id === inputEdge.source);
+      // A section's object port: an object of its member fields.
+      if (!sourceNode) upstreamType = sectionSourceType(state, inputEdge.source);
       const data = sourceNode?.data as {
         contract?: BlockContract;
         groupOutputs?: Array<{ name: string; type?: FlowType }>;

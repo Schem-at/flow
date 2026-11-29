@@ -21,6 +21,8 @@ import PreviewNode from './PreviewNode';
 import BranchNode from './BranchNode';
 import RepeatNode from './RepeatNode';
 import ExportNode from './ExportNode';
+import SectionNode from './SectionNode';
+import { SECTION_NODE_TYPE } from '../../lib/sectionCanvas';
 import { withNodeBoundary } from './NodeErrorBoundary';
 
 /**
@@ -76,6 +78,9 @@ export const nodeTypes = {
   map: wrap(MapNode),             // iterates a body subgraph over a list → list
   repeat: wrap(RepeatNode),       // iterative reduce/loop over a body subgraph
 
+  // Derived, never stored: the card of an input section of flow.interface
+  [SECTION_NODE_TYPE]: wrap(SectionNode),
+
 };
 
-export { CodeNode, InputNode, OutputNode, ExportNode, ViewerNode, PreviewNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, BranchNode, MapNode, RepeatNode };
+export { CodeNode, InputNode, OutputNode, ExportNode, ViewerNode, PreviewNode, AssetNode, CommentNode, FrameNode, RerouteNode, ConstantNode, BundleNode, UnbundleNode, InspectNode, GroupNode, SwitchNode, BranchNode, MapNode, RepeatNode, SectionNode };
