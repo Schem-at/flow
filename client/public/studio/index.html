@@ -10,6 +10,7 @@
   canvas { display: block; outline: none; }
   #boot { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; background: #111112; transition: opacity .25s ease; }
   #boot.done { opacity: 0; pointer-events: none; }
+  #boot[hidden] { display: none; }
   .loading { display: flex; align-items: center; gap: 12px; font-size: 13px; letter-spacing: .01em; color: #8b8b93; }
   .spinner { width: 14px; height: 14px; border-radius: 50%; border: 1.5px solid #2c2c31; border-top-color: #8b8b93; animation: spin .9s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -29,10 +30,14 @@
 <script type="module">
   const boot = document.getElementById('boot');
   let ready = false;
+  const message = (error) => (error && (error.message || String(error))) || 'Unknown error';
 
+  let failed = false;
   function fail(title, explanation, detail) {
-    if (ready) return;
+    if (failed) return;
+    failed = true;
     ready = true;
+    boot.hidden = false;
     const card = document.createElement('div');
     card.className = 'card';
     card.setAttribute('role', 'alert');
@@ -51,11 +56,22 @@
     back.target = '_top';
     back.textContent = '← Back to tools';
     back.addEventListener('click', (event) => {
-      const bridge = window.parent !== window ? window.parent.__FLOW_BRIDGE__ : null;
+      const bridge = hostBridge;
       if (!bridge) return;
       event.preventDefault();
       bridge.navigate('/');
     });
+    if (title === CRASHED) {
+      const reload = document.createElement('a');
+      reload.href = '#';
+      reload.textContent = 'Reload the editor';
+      reload.style.marginRight = '16px';
+      reload.addEventListener('click', (event) => {
+        event.preventDefault();
+        location.reload();
+      });
+      card.append(reload);
+    }
     card.append(back);
     boot.replaceChildren(card);
     boot.classList.remove('done');
@@ -65,13 +81,69 @@
     if (ready) return;
     ready = true;
     boot.classList.add('done');
-    setTimeout(() => boot.remove(), 300);
+    setTimeout(() => {
+      if (!failed) boot.hidden = true;
+    }, 300);
   }
 
-  const message = (error) => (error && (error.message || String(error))) || 'Unknown error';
-  // A crash while starting has no other place to show; after start the studio reports its own errors.
-  addEventListener('error', (event) => fail('The studio stopped while starting', 'An error was thrown before the editor was ready.', event.message));
-  addEventListener('unhandledrejection', (event) => fail('The studio stopped while starting', 'An error was thrown before the editor was ready.', message(event.reason)));
+  // A Rust panic aborts the whole studio: the canvas stays on screen but never
+  // answers again. The panic hook prints the reason to console.error just before
+  // the abort, so keep it and show it in place of a frozen editor.
+  const CRASHED = 'The studio crashed';
+  let panic = '';
+  const consoleError = console.error.bind(console);
+  console.error = (...args) => {
+    const text = args.map((arg) => (typeof arg === 'string' ? arg : message(arg))).join(' ');
+    if (text.startsWith('panicked at')) panic = text.split('\n\nStack:')[0];
+    consoleError(...args);
+  };
+  const isAbort = (text) => /unreachable|RuntimeError|panicked at/.test(text || '');
+  function onError(text) {
+    if (isAbort(text) || panic) return fail(CRASHED, 'The editor hit an internal error and stopped. Unsaved changes in this tab are lost.', panic || text);
+    // Other errors only matter while starting: there is nowhere else to show them yet.
+    if (!ready) fail('The studio stopped while starting', 'An error was thrown before the editor was ready.', text);
+  }
+  addEventListener('error', (event) => onError(event.message || message(event.error)));
+  addEventListener('unhandledrejection', (event) => onError(message(event.reason)));
+
+  // The app's bridge lives in the parent window, which is another JavaScript
+  // realm: its objects, promises and typed arrays are not `instanceof` this
+  // window's Object, Promise or Uint8Array, and those are the checks the WASM
+  // side makes. So the studio never sees the parent's objects. It gets this
+  // adapter as window.__FLOW_BRIDGE__, which calls the parent and rebuilds
+  // every result out of this window's own types (bytes are re-viewed, not copied).
+  function localize(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    if (Array.isArray(value)) return Array.from(value, localize);
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = localize(value[key]);
+    return out;
+  }
+  function adoptBridge(host) {
+    const asyncCall = (name) => async (...args) => localize(await host[name](...args));
+    const call = (name) => (...args) => {
+      if (typeof host[name] === 'function') host[name](...args);
+    };
+    return {
+      getInitialContext: asyncCall('getInitialContext'),
+      loadSample: asyncCall('loadSample'),
+      runFlow: asyncCall('runFlow'),
+      saveFlow: asyncCall('saveFlow'),
+      pickFile: asyncCall('pickFile'),
+      downloadFile: call('downloadFile'),
+      navigate: call('navigate'),
+      openDocs: call('openDocs'),
+      onFlowMetaChanged: call('onFlowMetaChanged'),
+    };
+  }
+  let hostBridge = null;
+  try {
+    hostBridge = window.parent !== window ? window.parent.__FLOW_BRIDGE_HOST__ || null : null;
+  } catch {
+    hostBridge = null; // a cross-origin parent: run standalone
+  }
+  if (hostBridge) window.__FLOW_BRIDGE__ = adoptBridge(hostBridge);
 
   async function start() {
     if (typeof WebAssembly !== 'object') {

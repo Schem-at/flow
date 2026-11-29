@@ -2,7 +2,10 @@
  * The editor: GPUI flow-studio (Rust compiled to WASM) in a full-viewport
  * iframe. This component only hosts it. It builds the bridge the studio talks
  * to (lib/gpuiBridge) for the current URL and puts it on
- * window.__FLOW_BRIDGE__, where the iframe reads it as window.parent's.
+ * window.__FLOW_BRIDGE_HOST__. The studio's page (public/studio/index.html)
+ * wraps that in an adapter made of its own window's types and gives the WASM
+ * the adapter as its window.__FLOW_BRIDGE__: objects from this window fail the
+ * `instanceof` checks the WASM side makes, because the iframe is another realm.
  *
  * GPUI owns one top-level window per page, so a different document means a
  * fresh iframe (the key changes). A save that moves the URL to the new flow's
@@ -54,9 +57,9 @@ export function GpuiEditor() {
 
   // Before paint, so the bridge is in place however early the iframe asks for it.
   useLayoutEffect(() => {
-    window.__FLOW_BRIDGE__ = session.bridge;
+    window.__FLOW_BRIDGE_HOST__ = session.bridge;
     return () => {
-      if (window.__FLOW_BRIDGE__ === session.bridge) delete window.__FLOW_BRIDGE__;
+      if (window.__FLOW_BRIDGE_HOST__ === session.bridge) delete window.__FLOW_BRIDGE_HOST__;
     };
   }, [session.bridge]);
 

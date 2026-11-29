@@ -2,8 +2,10 @@
  * The browser side of the GPUI flow-studio editor.
  *
  * flow-studio (Rust, compiled to WASM) runs in a same-origin iframe at
- * /studio/index.html and talks to this app through one object,
- * window.parent.__FLOW_BRIDGE__. This module builds that object for an editor
+ * /studio/index.html and talks to this app through one object. The app
+ * publishes it as window.__FLOW_BRIDGE_HOST__; the studio page wraps it in an
+ * adapter of its own window's types and hands the WASM that adapter as
+ * window.__FLOW_BRIDGE__. This module builds the object for an editor
  * route: it hands the studio its first document, runs flows in the shared
  * worker, and saves, picks and downloads files through the app's existing code.
  *
@@ -97,7 +99,8 @@ export interface FlowBridge {
 
 declare global {
   interface Window {
-    __FLOW_BRIDGE__?: FlowBridge;
+    /** The app's bridge, on the app's window. The studio page adapts it into its own window.__FLOW_BRIDGE__. */
+    __FLOW_BRIDGE_HOST__?: FlowBridge;
   }
 }
 
@@ -546,14 +549,15 @@ export function createFlowBridge(route: StudioRoute, deps: BridgeDeps): FlowBrid
         for (const file of fileInputs ?? []) {
           values[file.fieldName] = {
             format: extensionOf(file.name) || 'bin',
-            data: file.bytes,
+            // Re-viewed in this window: the studio's arrays come from the iframe's realm.
+            data: toBytes(file.bytes) ?? file.bytes,
             metadata: { name: file.name, fileSize: file.bytes.byteLength },
           };
         }
         inputs = validateInputs(doc as never, values);
         const compiled = compileFlow(doc as CompileInput, { trace: true });
         source = compiled.source;
-        stats = { compileMs: performance.now() - started, nodeCount: compiled.nodeOrder.length, hash: compiled.hash };
+        stats = { compileMs: performance.now() - started, nodeCount: doc.nodes.length, hash: compiled.hash };
       } catch (err) {
         return failed((err as Error).message || 'The flow could not be compiled.');
       }
