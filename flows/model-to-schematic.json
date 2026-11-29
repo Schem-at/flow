@@ -727,6 +727,13 @@
         }
       }
     ],
-    "outputs": []
+    "outputs": [
+      {
+        "field": "output-schematic"
+      },
+      {
+        "field": "output-metadata"
+      }
+    ]
   }
 }

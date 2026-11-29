@@ -3,6 +3,8 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { portInputData } from './port.mjs';
+// Built core (run `bun run build` in packages/core first).
+import { normalizeInterface } from '../../packages/core/dist/index.js';
 
 const root = join(import.meta.dirname, '../..');
 const srcDir = join(root, 'tools'), outDir = join(root, 'flows');
@@ -42,7 +44,9 @@ for (const path of walk(srcDir)) {
     }
   }
   const { nodes: _n, edges, ...rest } = graph;
-  const out = { ...rest, format: 3, nodes, edges, interface: { version: 1, inputs, outputs: [] } };
+  const draft = { ...rest, format: 3, nodes, edges, interface: { version: 1, inputs, outputs: [] } };
+  // Store the interface in its normal form, with every input and output listed.
+  const out = { ...draft, interface: normalizeInterface(draft) };
   const dest = join(outDir, rel);
   mkdirSync(dirname(dest), { recursive: true });
   writeFileSync(dest, JSON.stringify(out, null, 2) + '\n');

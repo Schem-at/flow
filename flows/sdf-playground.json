@@ -257,6 +257,13 @@
         }
       }
     ],
-    "outputs": []
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-definition"
+      }
+    ]
   }
 }

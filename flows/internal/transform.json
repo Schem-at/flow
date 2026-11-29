@@ -184,6 +184,10 @@
         "field": "format"
       }
     ],
-    "outputs": []
+    "outputs": [
+      {
+        "field": "output"
+      }
+    ]
   }
 }

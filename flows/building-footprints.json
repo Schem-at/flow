@@ -153,6 +153,13 @@
         }
       }
     ],
-    "outputs": []
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-buildings"
+      }
+    ]
   }
 }

@@ -292,6 +292,19 @@
         }
       }
     ],
-    "outputs": []
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-frame"
+      },
+      {
+        "field": "out-durationMs"
+      },
+      {
+        "field": "out-animation"
+      }
+    ]
   }
 }

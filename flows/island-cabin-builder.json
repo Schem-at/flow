@@ -482,6 +482,13 @@
         }
       }
     ],
-    "outputs": []
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-summary"
+      }
+    ]
   }
 }

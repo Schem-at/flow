@@ -279,6 +279,16 @@
         }
       }
     ],
-    "outputs": []
+    "outputs": [
+      {
+        "field": "out-schematic"
+      },
+      {
+        "field": "out-analysis"
+      },
+      {
+        "field": "out-world"
+      }
+    ]
   }
 }
