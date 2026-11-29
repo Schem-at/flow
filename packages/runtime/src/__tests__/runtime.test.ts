@@ -2,6 +2,7 @@ import { beforeAll, describe, it, expect } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { readZipArchive } from '@flow/core';
 import { join, resolve } from 'node:path';
 import {
   inspectFlow,
@@ -447,5 +448,96 @@ describe('contract enforcement at run time', () => {
     await expect(runFlow(flow(), { inputs: { height: 999 } })).rejects.toThrow('Height is outside the allowed range.');
     await expect(runFlow(flow(), { inputs: { height: 4.5 } })).rejects.toThrow('Height is outside the allowed range.');
     await expect(runFlow(flow(), { inputs: { block: 'minecraft:stone' } })).rejects.toThrow('Block: "minecraft:stone" is not in the wool tag.');
+  });
+});
+
+describe('output sections and --zip', () => {
+  function bundledResult(): FlowRunResult {
+    const result = fakeResult({
+      tower: { data: new Uint8Array([1, 2, 3]), format: 'schem', filename: 'tower.schem' },
+      preview: 'a picture',
+      notes: 'loose output',
+    });
+    result.flow = {
+      format: 3,
+      nodes: [
+        { id: 'c', type: 'code', data: {} },
+        { id: 'o1', type: 'output', data: { label: 'tower' } },
+        { id: 'o2', type: 'output', data: { label: 'preview' } },
+        { id: 'o3', type: 'output', data: { label: 'notes' } },
+      ],
+      edges: [{ source: 'c', target: 'o1' }, { source: 'c', target: 'o2' }, { source: 'c', target: 'o3' }],
+      interface: {
+        version: 1,
+        inputs: [],
+        outputs: [{ section: { id: 's', label: 'Build', description: 'Everything to place it', bundle: 'zip', items: [{ field: 'o1' }, { field: 'o2' }] } }],
+      },
+    };
+    return result;
+  }
+
+  it('writes individual files by default', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-zip-'));
+    try {
+      writeFlowOutputs(bundledResult(), { outDir: dir });
+      expect(readdirSync(dir).sort()).toEqual(['notes.txt', 'preview.txt', 'tower.schem']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes a bundled section as one archive with --zip, leaving other outputs as files', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-zip-'));
+    try {
+      const written = writeFlowOutputs(bundledResult(), { outDir: dir, zip: true });
+      expect(readdirSync(dir).sort()).toEqual(['Build.zip', 'notes.txt']);
+      expect(written.map((w) => [w.key, w.format]).sort()).toEqual([['Build', 'zip'], ['notes', 'txt']]);
+      const entries = readZipArchive(new Uint8Array(readFileSync(join(dir, 'Build.zip'))));
+      expect([...entries.keys()].sort()).toEqual(['preview.txt', 'tower.schem']);
+      expect([...entries.get('tower.schem')!]).toEqual([1, 2, 3]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('flow-cli.mjs flags and help', () => {
+  function sectionedTower(): FlowLike {
+    const flow = makeTowerFlow() as FlowLike;
+    flow.interface = {
+      version: 1,
+      inputs: [{ section: { id: 'sec', label: 'Tower', description: 'Size and material', items: [{ field: 'in_h' }, { field: 'in_blk' }] } }],
+      outputs: [],
+    };
+    return flow;
+  }
+  const run = (dir: string, args: string[]) => spawnSync(process.execPath, [cliBundle, ...args], { cwd: dir, encoding: 'utf8' });
+
+  it('accepts inputs as flags and prints help grouped by section', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'flow-cli-flags-'));
+    try {
+      const flowPath = join(dir, 'tower.flow');
+      writeFileSync(flowPath, packFlowBundle(sectionedTower() as any));
+
+      const help = run(dir, [flowPath, '--help']);
+      expect(help.status).toBe(0);
+      expect(help.stdout).toContain('Tower Size and material:');
+      expect(help.stdout).toMatch(/--height <number>\s+\(default 4\)/);
+      expect(help.stdout).toMatch(/--block <text>\s+\(default minecraft:stone_bricks\)/);
+
+      const ok = run(dir, [flowPath, '--height', '5', '--block', 'minecraft:diamond_block', '--json']);
+      expect(ok.status).toBe(0);
+      expect(JSON.parse(ok.stdout).outputs.tower.blockCount).toBe(10);
+
+      const typo = run(dir, [flowPath, '--heigth', '5']);
+      expect(typo.status).toBe(1);
+      expect(typo.stderr).toContain('Unknown option: --heigth. Inputs: --height, --block');
+
+      const generic = run(dir, ['--help']);
+      expect(generic.status).toBe(0);
+      expect(generic.stdout).toContain('usage: flow-run <file.flow|file.json|->');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

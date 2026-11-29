@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createZipArchive, getFlowContract, type ZipEntryInput } from '@flow/core';
 import {
   loadedNucleationModule,
   parseFlowInput,
@@ -203,7 +204,7 @@ function uniqueFileName(name: string, used: Set<string>): string {
  */
 export function writeFlowOutputs(
   result: FlowRunResult,
-  options: { out?: string; outDir?: string; format?: ExportFormat; outputKey?: string },
+  options: { out?: string; outDir?: string; format?: ExportFormat; outputKey?: string; zip?: boolean },
 ): WrittenOutput[] {
   const written: WrittenOutput[] = [];
 
@@ -244,8 +245,16 @@ export function writeFlowOutputs(
     const dir = resolve(options.outDir);
     mkdirSync(dir, { recursive: true });
     const used = new Set<string>();
+    // With --zip, an output section marked "bundle as zip" is written as one
+    // archive instead of its individual files.
+    const bundles = options.zip ? zipSections(result.flow) : [];
     for (const [key, val] of Object.entries(result.outputs)) {
       const serialized = serializeOutput(val, options.format, key);
+      const bundle = bundles.find((b) => b.keys.has(key));
+      if (bundle) {
+        bundle.entries.push({ name: uniqueFileName(safeFileName(serialized.filename, key), bundle.used), bytes: serialized.bytes });
+        continue;
+      }
       // Filenames come from the flow, which may be untrusted: keep only the
       // final path segment so nothing can be written outside `dir`.
       const name = uniqueFileName(safeFileName(serialized.filename, key), used);
@@ -261,7 +270,42 @@ export function writeFlowOutputs(
         byteLength: serialized.bytes.byteLength,
       });
     }
+    for (const bundle of bundles) {
+      if (!bundle.entries.length) continue;
+      const bytes = createZipArchive(bundle.entries);
+      const name = uniqueFileName(safeFileName(`${bundle.label}.zip`, 'outputs.zip'), used);
+      const dest = resolve(dir, name);
+      if (!dest.startsWith(dir + sep)) {
+        throw new Error(`Refusing to write output group "${bundle.label}" outside ${dir}`);
+      }
+      writeFileSync(dest, bytes);
+      written.push({ key: bundle.label, path: dest, format: 'zip', byteLength: bytes.byteLength });
+    }
   }
 
   return written;
+}
+
+interface ZipBundle {
+  label: string;
+  keys: Set<string>;
+  entries: ZipEntryInput[];
+  used: Set<string>;
+}
+
+/** The flow's output sections that are marked to be bundled as a zip. */
+function zipSections(flow: FlowLike): ZipBundle[] {
+  let contract;
+  try {
+    contract = getFlowContract(flow as any);
+  } catch {
+    return [];
+  }
+  const bundles: ZipBundle[] = [];
+  for (const item of contract.interface.outputs) {
+    if ('section' in item && item.section.bundle === 'zip') {
+      bundles.push({ label: item.section.label, keys: new Set(item.section.outputs.map((o) => o.name)), entries: [], used: new Set() });
+    }
+  }
+  return bundles;
 }
