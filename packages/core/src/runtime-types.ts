@@ -260,7 +260,7 @@ declare const Asm: {
 
 export const PROVIDER_DECLARATIONS: Record<string, string> = {
   nucleation: SCHEMATIC,
-  flowlib: `${STANDARD}\n${TOOLKIT}\ndeclare const Bytes: { read(value: unknown): Uint8Array; text(value: unknown): string; fromBase64(value: string): Uint8Array; toBase64(value: Uint8Array): string };`,
+  flowlib: `${STANDARD}\n${TOOLKIT}\ndeclare const Bytes: { read(value: unknown): Uint8Array; text(value: unknown): string; fromBase64(value: string): Uint8Array; toBase64(value: Uint8Array): string; fromUtf8(text: string): Uint8Array; toUtf8(bytes: Uint8Array): string; fromHex(hex: string): Uint8Array; toHex(bytes: Uint8Array): string; concat(...chunks: Uint8Array[]): Uint8Array };`,
   vendor: VENDOR,
   schemati: SCHEMATI,
   rom: ROM,

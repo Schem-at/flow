@@ -273,7 +273,7 @@
       },
       "data": {
         "label": "Map pixels to blocks",
-        "code": "type Inputs = { image: PixelImage; palette: ResolvedPalette; orientation: 'wall' | 'floor'; dither: boolean };\ntype Outputs = { schematic: Schematic };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.4, 'Matching colours to blocks');\n  return { schematic: Blocks.pixelArt(inputs.image, inputs.palette, inputs.orientation, inputs.dither) };\n}",
+        "code": "type Inputs = { image: PixelImage; palette: ResolvedPalette; orientation: 'wall' | 'floor'; dither: boolean };\ntype Outputs = { schematic: Build };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.4, 'Matching colours to blocks');\n  return { schematic: Blocks.pixelArt(inputs.image, inputs.palette, inputs.orientation, inputs.dither) };\n}",
         "contract": {
           "inputs": {
             "image": {
@@ -336,7 +336,7 @@
       },
       "data": {
         "label": "Describe result",
-        "code": "type Inputs = { schematic: Schematic };\ntype Outputs = { metadata: { dimensions: number[]; block_count: number; blocks_used: Record<string, number>; palette_size: number; placed: number } };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.9, 'Measuring the result');\n  return { metadata: Blocks.measure(inputs.schematic) };\n}",
+        "code": "type Inputs = { schematic: Build };\ntype Outputs = { metadata: { dimensions: number[]; block_count: number; blocks_used: Record<string, number>; palette_size: number; placed: number } };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.9, 'Measuring the result');\n  return { metadata: Blocks.measure(inputs.schematic) };\n}",
         "contract": {
           "inputs": {
             "schematic": {

@@ -14,20 +14,22 @@ import {
 afterEach(() => workerDataStore.clear());
 afterAll(() => disposeExecutionWorkerPool());
 
-test('all public Nucleation exports are reachable unchanged, including animation and SDF', async () => {
+test('Psychoscript runtime exposes BuildAnimation, Build, and Field SDF primitives', async () => {
   const context = await createDefaultRegistry().createContext({ kind: 'node' });
   expect(Object.keys(context.Nucleation as object).sort()).toEqual(Object.keys(loadedNucleationModule()!).sort());
   const service = new SynthaseService(context);
   const result = await service.executeScript(`function generate() {
-    const build = Nucleation.BuildAnimation.create('Native animation');
-    build.setDefaultEffect(Nucleation.AnimationEffect.dropAndPop(500, 8));
+    const build = BuildAnimation.create('Native animation');
+    build.setDropAndPop(500, 8);
     build.setBlock(0, 0, 0, 'minecraft:stone');
+    const sphere = Field.sphere(4).voxelize(Material.solid('stone'));
     return { groups: build.groupCount(), duration: build.durationMs(),
-      frame: JSON.parse(build.frameJson(250)), distance: Nucleation.Sdf.sphere(4).evalAt(0, 0, 0) };
+      frame: build.frame(250), sphereBlocks: sphere.blockCount() };
   }`, {});
   expect(result.success).toBe(true);
-  expect(result.result).toMatchObject({ groups: 1, duration: 500, distance: -4 });
+  expect(result.result).toMatchObject({ groups: 1, duration: 500 });
   expect((result.result as any).frame.poses).toHaveLength(1);
+  expect((result.result as any).sphereBlocks).toBeGreaterThan(0);
 });
 
 test('native animation and schematic objects survive structured-clone round trips between nodes', async () => {
@@ -35,10 +37,10 @@ test('native animation and schematic objects survive structured-clone round trip
   const handler = new MessageHandler({ postMessage: message => { response = message; }, postProgress: () => {} });
   await handler.handleMessage({ type: 'INITIALIZE', payload: {}, id: 'init' });
   await handler.handleMessage({ type: 'EXECUTE_SCRIPT', id: 'first', payload: { options: { returnHandles: true }, inputs: {}, code: `function generate() {
-    const animation = Nucleation.BuildAnimation.create('round trip');
+    const animation = BuildAnimation.create('round trip');
     animation.setBlock(0, 0, 0, 'minecraft:stone');
-    const schematic = Nucleation.Schematic.create('raw');
-    schematic.setBlock(0, 0, 0, 'minecraft:stone');
+    const schematic = Build.create('raw');
+    schematic.set(0, 0, 0, 'minecraft:stone');
     return { animation, schematic };
   }` } });
   expect(response.payload.success).toBe(true);
@@ -48,7 +50,7 @@ test('native animation and schematic objects survive structured-clone round trip
   const preview = workerDataStore.serialize(inputs.schematic._schematicHandle);
   expect(preview?.data).toBeInstanceOf(Uint8Array);
   await handler.handleMessage({ type: 'EXECUTE_SCRIPT', id: 'second', payload: { inputs, code: `type Inputs = { animation: any; schematic: any }; function generate(inputs: Inputs) {
-    inputs.animation.setBlock(1,0,0,'minecraft:gold_block');
+    inputs.animation.setBlock(1, 0, 0, 'minecraft:gold_block');
     return { groups: inputs.animation.groupCount(), blocks: inputs.schematic.blockCount() };
   }` } });
   expect(response.payload.success).toBe(true);

@@ -3,6 +3,30 @@
  * This file is the entry point for the browser worker bundle
  */
 
+// Psychoscript's VM timeslice yield calls `setImmediate`, which exists in Node/Bun
+// but not in browser DedicatedWorkerGlobalScope. Polyfill with a zero-delay
+// MessageChannel macrotask (avoiding the browser's 4ms nested setTimeout clamp).
+if (typeof (globalThis as { setImmediate?: unknown }).setImmediate !== 'function') {
+  const g = globalThis as unknown as {
+    setImmediate: (fn: (...args: unknown[]) => void, ...args: unknown[]) => number;
+  };
+  if (typeof MessageChannel !== 'undefined') {
+    const channel = new MessageChannel();
+    const queue: Array<() => void> = [];
+    channel.port1.onmessage = () => {
+      const fn = queue.shift();
+      if (fn) fn();
+    };
+    g.setImmediate = (fn, ...args) => {
+      queue.push(() => fn(...args));
+      channel.port2.postMessage(undefined);
+      return queue.length;
+    };
+  } else {
+    g.setImmediate = (fn, ...args) => setTimeout(fn, 0, ...args) as unknown as number;
+  }
+}
+
 import { MESSAGE_TYPES, type WorkerMessage } from '../types/index.js';
 import { MessageHandler } from './MessageHandler.js';
 

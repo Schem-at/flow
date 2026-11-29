@@ -20,10 +20,23 @@ const files = walk(dir).map((p) => relative(dir, p)).sort();
 const load = (file: string) => JSON.parse(readFileSync(join(dir, file), 'utf8'));
 
 describe('authored flows', () => {
-  it('ports all nine tools', () => {
+  it('ports all nine tools and six showcase examples', () => {
     expect(files).toEqual([
-      'build-animation.json', 'building-footprints.json', 'circuit-lab.json', 'image-to-schematic.json',
-      'internal/transform.json', 'island-cabin-builder.json', 'model-to-schematic.json', 'sdf-playground.json', 'skin-statue.json',
+      'build-animation.json',
+      'building-footprints.json',
+      'circuit-lab.json',
+      'examples/gpu-barrel-rom.json',
+      'examples/input-output-kitchen-sink.json',
+      'examples/palette-gradient-studio.json',
+      'examples/redstone-signal-analyzer.json',
+      'examples/terrain-data-pipeline.json',
+      'examples/voxel-dataviz-charts.json',
+      'image-to-schematic.json',
+      'internal/transform.json',
+      'island-cabin-builder.json',
+      'model-to-schematic.json',
+      'sdf-playground.json',
+      'skin-statue.json',
     ]);
   });
 

@@ -120,7 +120,7 @@ export const NUCLEATION_AMBIENT_DTS = ambientizeNucleationDts(nucleationRawDts);
 
 export const AMBIENT_DTS = BLOCKS_DTS + `
 /** Convert native binary exports and file assets without platform-specific APIs. */
-declare const Bytes: { read(value: unknown): Uint8Array; text(value: unknown): string; fromBase64(value: string): Uint8Array; toBase64(value: Uint8Array): string };
+declare const Bytes: { read(value: unknown): Uint8Array; text(value: unknown): string; fromBase64(value: string): Uint8Array; toBase64(value: Uint8Array): string; fromUtf8(text: string): Uint8Array; toUtf8(bytes: Uint8Array): string; fromHex(hex: string): Uint8Array; toHex(bytes: Uint8Array): string; concat(...chunks: Uint8Array[]): Uint8Array };
 // ---- Widget helper types (erased at runtime; config drives the UI) ----
 
 /** A number edited with a slider widget. */
@@ -164,8 +164,8 @@ declare class Image {
   data: Uint8ClampedArray;
   /** Blank transparent image. */
   static create(width: number, height: number): Image;
-  /** Render a heightfield through a palette (auto-normalized). */
-  static fromField(field: Field, palette?: FieldPalette, options?: { normalize?: boolean }): Image;
+  /** Render a heightfield or Rust Grid2D through a palette (auto-normalized). */
+  static fromField(field: Field | RustGrid, palette?: FieldPalette, options?: { normalize?: boolean }): Image;
   /** A small transparent placeholder for early-return paths. */
   static blank(width?: number, height?: number): Image;
   /** Sample [r,g,b] stops at t in [0,1] with linear interpolation. */
@@ -589,8 +589,13 @@ declare const input: {
 declare class Build {
   readonly id: string;
   static create(name?: string): Build;
+  static fromBytes(data: Uint8Array | string | ToolFile | Build, format?: string): Build;
   /** Place a single block (short names like "stone" or "oak_planks" work; auto-batched into Rust!). */
   set(x: number, y: number, z: number, block: string): this;
+  setBlocks(positions: number[] | number[][], block: string): this;
+  setBlockEntity(x: number, y: number, z: number, id: string, snbt: string): this;
+  /** Place a Minecraft barrel whose comparator output signal is exactly 0..15. */
+  setBarrelSignal(x: number, y: number, z: number, signal: number, facing?: 'up' | 'down' | 'north' | 'south' | 'east' | 'west'): this;
   get(x: number, y: number, z: number): string;
   /** Fill a solid box between two corners (inclusive). */
   box(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, block: string): this;
@@ -609,7 +614,9 @@ declare class Build {
   replace(mapping: Record<string, string>): number;
   counts(includeAir?: boolean): Array<{ block: string; count: number }>;
   blockCount(): number;
+  rotateX(degrees?: number): this;
   rotateY(degrees?: number): this;
+  rotateZ(degrees?: number): this;
   flipX(): this;
   flipZ(): this;
   translate(dx: number, dy: number, dz: number): this;
@@ -634,7 +641,10 @@ declare class Palette {
   static wood(): Palette;
   static grayscale(): Palette;
   static fromBlocks(blocks: string[]): Palette;
+  forMaterial(transparent?: boolean): Palette;
+  len(): number;
   closest(r: number, g: number, b: number): string;
+  closestBlock(r: number, g: number, b: number): string;
   imageToSchematic(rgba: Uint8Array | number[], width: number, height: number, opts?: { orientation?: 'wall_xy' | 'wall_zy' | 'floor_xz'; dither?: 'floyd_steinberg' | 'bayer4' | 'none'; alphaThreshold?: number }): Build;
 }
 
@@ -647,6 +657,25 @@ declare class Sim {
   settle(budget?: number): { tick: number; changes: number; quiescent: boolean };
   get(x: number, y: number, z: number): string;
   bake(name?: string): Build;
+  bakeTo(build: Build): Build;
+  recordTimeline(): this;
+  stopTimeline(): this;
+  tickCount(): number;
+  machineGraph(): Record<string, unknown>;
+  timelineActivity(): Record<string, unknown>;
+}
+
+declare class BuildAnimation {
+  readonly id: string;
+  static create(name?: string): BuildAnimation;
+  setDropAndPop(durationMs?: number, height?: number): this;
+  setStepMs(ms: number): this;
+  setBlock(x: number, y: number, z: number, block: string): this;
+  groupCount(): number;
+  durationMs(): number;
+  frame(timeMs: number): Record<string, unknown>;
+  frameJson(timeMs: number): string;
+  toBuild(): Build;
 }
 
 declare const world: { create(name?: string): Build };

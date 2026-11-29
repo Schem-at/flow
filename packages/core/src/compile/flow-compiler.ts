@@ -715,6 +715,11 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
         const edge = flow.edges.find((e) => e.target === out.id);
         if (edge) enqueueSource(edge.source);
       }
+      for (const exp of exportNodes) {
+        if (!flow.edges.some((e) => e.source === exp.id)) {
+          enqueueSource(exp.id);
+        }
+      }
     }
 
     while (queue.length > 0) {
@@ -1624,6 +1629,18 @@ function compileGraph(flow: FlowLike, options: CompileOptions): CompiledFlow {
     usedOutputNames.add(name);
     outputs.push(name);
     outputEntries.push(`${literal(name)}: ${sourceExpression(edge.source, edge.sourceHandle)}`);
+  }
+  for (const node of exportNodes) {
+    if (flow.edges.some((e) => e.source === node.id)) continue;
+    const varName = exportVar.get(node.id);
+    if (!varName) continue;
+    const baseName = node.data.label || (node.data as ExportNodeData).filename || node.id;
+    let name = baseName;
+    let i = 2;
+    while (usedOutputNames.has(name)) name = `${baseName}_${i++}`;
+    usedOutputNames.add(name);
+    outputs.push(name);
+    outputEntries.push(`${literal(name)}: ${varName}`);
   }
   if (outputEntries.length === 0) {
     // No output nodes: expose the terminal code nodes' full results.

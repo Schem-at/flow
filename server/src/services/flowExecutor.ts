@@ -345,7 +345,7 @@ function isSchematicFilename(filename?: string): boolean {
   return dot >= 0 && SCHEMATIC_EXTENSIONS.has(filename.slice(dot).toLowerCase());
 }
 
-function detectFormatFromFilename(filename?: string, fallback = 'bin'): string {
+function detectFormatFromFilename(filename?: string, fallback?: string): string | undefined {
   if (!filename) return fallback;
   const dot = filename.lastIndexOf('.');
   if (dot < 0 || dot === filename.length - 1) return fallback;
@@ -392,10 +392,10 @@ function normalizeFileInputValue(value: unknown, kind: string): unknown {
               ? 'webp'
               : kind === 'image'
                 ? 'png'
-                : 'bin';
+                : undefined;
     const bytes = new Uint8Array(Buffer.from(base64, 'base64'));
     return {
-      format,
+      ...(format ? { format } : {}),
       data: bytes,
       base64,
       metadata: { fileSize: bytes.byteLength },
@@ -405,8 +405,9 @@ function normalizeFileInputValue(value: unknown, kind: string): unknown {
   // Raw Uint8Array (e.g., from multipart/form-data upload)
   const rawBytes = toBytes(value);
   if (rawBytes) {
+    const format = kind === 'schematic' ? 'schem' : kind === 'image' ? 'png' : undefined;
     return {
-      format: kind === 'schematic' ? 'schem' : kind === 'image' ? 'png' : 'bin',
+      ...(format ? { format } : {}),
       data: rawBytes,
       metadata: { fileSize: rawBytes.byteLength },
     };
@@ -428,10 +429,10 @@ function normalizeFileInputValue(value: unknown, kind: string): unknown {
           ? rec.format.toLowerCase().replace(/^\./, '')
           : kind === 'schematic' || isSchematicFilename(filename)
             ? detectFormatFromFilename(filename, 'schem')
-            : detectFormatFromFilename(filename, kind === 'image' ? 'png' : 'bin');
+            : detectFormatFromFilename(filename, kind === 'image' ? 'png' : undefined);
       return {
         ...rec,
-        format,
+        ...(format ? { format } : {}),
         data: existingBytes,
         ...(filename ? { filename } : {}),
       };
@@ -442,10 +443,10 @@ function normalizeFileInputValue(value: unknown, kind: string): unknown {
           ? rec.format.toLowerCase().replace(/^\./, '')
           : kind === 'schematic' || isSchematicFilename(filename)
             ? detectFormatFromFilename(filename, 'schem')
-            : detectFormatFromFilename(filename, kind === 'image' ? 'png' : 'bin');
+            : detectFormatFromFilename(filename, kind === 'image' ? 'png' : undefined);
       return {
         ...rec,
-        format,
+        ...(format ? { format } : {}),
         ...(filename ? { filename } : {}),
       };
     }

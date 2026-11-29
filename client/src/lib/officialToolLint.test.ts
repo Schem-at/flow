@@ -7,6 +7,7 @@ import { createNodeBlockTypechecker } from './block/typecheck';
 const graphs = {
   ...import.meta.glob('../../../flows/*.json', { eager: true, import: 'default' }),
   ...import.meta.glob('../../../flows/internal/*.json', { eager: true, import: 'default' }),
+  ...import.meta.glob('../../../flows/examples/*.json', { eager: true, import: 'default' }),
 };
 const typecheck = createNodeBlockTypechecker();
 

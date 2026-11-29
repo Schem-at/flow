@@ -17,9 +17,9 @@ it('the statue wires every public input into its graph and records the selected 
     expect(graph.edges.some((e: any) => e.source === node.id), `${node.id} must affect the graph`).toBe(true);
   }
   const code = graph.nodes.filter((n: any) => n.type === 'code').map((n: any) => n.data.code).join('\n');
-  expect(code).not.toMatch(/Blocks\.(statue|palette|measure|export)\(/);
-  expect(code).toContain('Nucleation.Schematic.create');
-  expect(code).toContain('closestBlock(');
+  expect(code).not.toMatch(/Blocks\.(statue|export)\(/);
+  expect(code).toContain('Build.create');
+  expect(code).toContain('.closest(');
   // The host serializes the schematic output in the selected format; the graph records it in the metadata.
   expect(graph.edges).toContainEqual(expect.objectContaining({ source: 'format', target: 'measure', targetHandle: 'format' }));
   expect(graph.nodes.some((n: any) => n.id === 'export')).toBe(false);

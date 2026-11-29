@@ -92,6 +92,28 @@
         "nucleation",
       ],
     },
+    "packages/runtime": {
+      "name": "@flow/runtime",
+      "version": "0.1.0",
+      "bin": {
+        "flow-run": "dist/flow-cli.mjs",
+      },
+      "dependencies": {
+        "@flow/core": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/node": "^22.15.31",
+        "tsup": "^8.5.0",
+        "typescript": "^5.8.3",
+        "vitest": "^3.2.4",
+      },
+      "peerDependencies": {
+        "nucleation": "workspace:*",
+      },
+      "optionalPeers": [
+        "nucleation",
+      ],
+    },
     "server": {
       "name": "server",
       "version": "0.5.0",
@@ -274,6 +296,8 @@
     "@floating-ui/utils": ["@floating-ui/utils@0.2.12", "", {}, "sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww=="],
 
     "@flow/core": ["@flow/core@workspace:packages/core"],
+
+    "@flow/runtime": ["@flow/runtime@workspace:packages/runtime"],
 
     "@humanfs/core": ["@humanfs/core@0.19.2", "", { "dependencies": { "@humanfs/types": "^0.15.0" } }, "sha512-UhXNm+CFMWcbChXywFwkmhqjs3PRCmcSa/hfBgLIb7oQ5HNb1wS0icWsGtSAUNgefHeI+eBrA8I1fxmbHsGdvA=="],
 

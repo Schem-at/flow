@@ -580,7 +580,27 @@ export function createFlowBridge(route: StudioRoute, deps: BridgeDeps): FlowBrid
         const result = (isDict(raw.result) ? raw.result : {}) as Dict;
         const trace = isDict(result.__trace) ? (result.__trace as Record<string, Dict>) : null;
         const outputs = (trace ? (isDict(result.__outputs) ? result.__outputs : {}) : result) as Record<string, unknown>;
-        const { artifacts, summary } = await collectArtifacts(outputs, (id) => worker.getData(id));
+        const resolve = (id: string) => worker.getData(id);
+        const { artifacts, summary } = await collectArtifacts(outputs, resolve);
+        // Also materialize intermediate `preview` / `viewer` node artifacts from the live trace
+        // so canvas preview cards render inline thumbnails (PNGs, NGRD heightmaps, intermediate
+        // 3D schematics, tables, etc.) and open full interactive viewers when clicked.
+        if (trace) {
+          const usedKeys = new Set(artifacts.map((a) => a.key));
+          for (const node of doc.nodes) {
+            if (node.type !== 'preview' && node.type !== 'viewer') continue;
+            const entry = trace[node.id];
+            if (!entry || entry.status !== 'ok' || entry.value === undefined || entry.value === null) continue;
+            const rawLabel = typeof node.data?.label === 'string' ? node.data.label.trim() : '';
+            const key = rawLabel && !usedKeys.has(rawLabel) ? rawLabel : node.id;
+            if (usedKeys.has(key)) continue;
+            const part = await extract(key, entry.value, resolve);
+            if (part.artifacts.length > 0) {
+              usedKeys.add(key);
+              artifacts.push(...part.artifacts);
+            }
+          }
+        }
         const failures = Object.entries(trace ?? {}).filter(([, entry]) => entry.status === 'error');
         return {
           success: failures.length === 0,

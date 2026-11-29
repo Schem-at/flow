@@ -27,6 +27,8 @@ import { isNativeSchematic, nativeValueType } from '../utils/native-values.js';
 import { encodeWireBlob, createZipArchive } from '../serialization/index.js';
 import { isSchematicData } from '../types/index.js';
 import { base64ToBytes, bytesToBase64 } from '../utils/base64.js';
+import { resolvePalette } from '../tools/palette.js';
+import { assetBytes } from '../tools/assets.js';
 import type { ContextProviders } from './SynthaseService.js';
 
 export interface PsychoscriptExecuteOptions {
@@ -136,6 +138,23 @@ function cloneNativeSchematic(src: any, nuc: any): unknown {
     }
   }
   return dst;
+}
+
+/** Return true if a host value tree contains a mutable native handle (Sim / BuildAnimation) that must not be memoized across runs. */
+function containsMutableNativeHandle(value: unknown, depth = 0, seen: WeakSet<object> = new WeakSet()): boolean {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') return false;
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
+  if (seen.has(value as object)) return false;
+  seen.add(value as object);
+  const ntype = nativeValueType(value);
+  if (ntype === 'TickSimulation' || ntype === 'BuildAnimation') return true;
+  if (ntype) return false;
+  if (Array.isArray(value)) return value.some((item) => containsMutableNativeHandle(item, depth + 1, seen));
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Object.prototype || proto === null) {
+    return Object.values(value as Record<string, unknown>).some((v) => containsMutableNativeHandle(v, depth + 1, seen));
+  }
+  return false;
 }
 
 /** Estimate total blocks stored inside a host value tree for memory-bounded memo eviction. */
@@ -252,7 +271,7 @@ function computeInputSignature(
       const tok = handleTokens.get(obj.id);
       if (tok) return `hdl:${tok}`;
       // Never falsely cache-hit on an untagged native handle (e.g. non-memoized upstream node).
-      if (/^(sch|grd|fld|pal|sim)_/.test(obj.id)) return null;
+      if (/^(sch|grd|fld|pal|sim|anim)_/.test(obj.id)) return null;
       return `hdl:${obj.id}`;
     }
     keys.sort();
@@ -311,6 +330,13 @@ function dehydrateCachedOutputForVm(
     session.sims.set(id, value);
     handleTokens.set(id, tokenPrefix);
     return { __nucHandle: id, __nucKind: 'sim' };
+  }
+  if (ntype === 'BuildAnimation') {
+    const animations = ((session as any).animations ??= new Map<string, unknown>());
+    const id = `anim_${session.nextId++}`;
+    animations.set(id, value);
+    handleTokens.set(id, tokenPrefix);
+    return { __nucHandle: id, __nucKind: 'animation' };
   }
   if (Array.isArray(value)) {
     return value.map((item, idx) =>
@@ -494,13 +520,88 @@ function remapTraceErrors(value: unknown, index: LineSpanIndex): void {
 // ---------------------------------------------------------------------------
 
 const FLOW_SCRIPT_PRELUDE = `
-if (typeof Build === "function" && typeof Build.fromBytes !== "function") {
+if (typeof Build === "function") {
   Build.fromBytes = (data, format) => {
-    const payload = typeof data === "string"
-      ? data
-      : (data instanceof Uint8Array ? __u8ToB64(data) : data);
-    return new Build(__flow.decodeSchematic(payload, format));
+    if (data instanceof Build) return data;
+    const raw = (data && typeof data === "object" && !(data instanceof Uint8Array))
+      ? (data.data !== undefined ? data.data : data.base64)
+      : data;
+    const fmt = format !== undefined ? format : (data && typeof data === "object" ? data.format : undefined);
+    const payload = typeof raw === "string"
+      ? raw
+      : (raw instanceof Uint8Array ? __u8ToB64(raw) : raw);
+    return new Build(__flow.decodeSchematic(payload, fmt));
   };
+  if (typeof Build.prototype.rotateX !== "function") {
+    Build.prototype.rotateX = function(deg = 90) { __flow.buildRotate(this.id, "x", Number(deg)); return this; };
+  }
+  if (typeof Build.prototype.rotateZ !== "function") {
+    Build.prototype.rotateZ = function(deg = 90) { __flow.buildRotate(this.id, "z", Number(deg)); return this; };
+  }
+  if (typeof Build.prototype.setBlocks !== "function") {
+    Build.prototype.setBlocks = function(positions, block) { __flow.buildSetBlocks(this.id, positions, String(block)); return this; };
+  }
+  if (typeof Build.prototype.setBlockEntity !== "function") {
+    Build.prototype.setBlockEntity = function(x, y, z, id, snbt) {
+      __flow.buildSetBlockEntity(this.id, x | 0, y | 0, z | 0, String(id), String(snbt));
+      return this;
+    };
+  }
+  if (typeof Build.prototype.setBarrelSignal !== "function") {
+    Build.prototype.setBarrelSignal = function(x, y, z, signal, facing = "up") {
+      __flow.buildSetBarrelSignal(this.id, x | 0, y | 0, z | 0, Number(signal), String(facing));
+      return this;
+    };
+  }
+}
+if (typeof Palette === "function") {
+  if (typeof Palette.prototype.forMaterial !== "function") {
+    Palette.prototype.forMaterial = function(transparent = false) {
+      return new Palette(__flow.palForMaterial(this.id, Boolean(transparent)));
+    };
+  }
+  if (typeof Palette.prototype.len !== "function") {
+    Palette.prototype.len = function() { return __flow.palLen(this.id); };
+  }
+  if (typeof Palette.prototype.closestBlock !== "function") {
+    Palette.prototype.closestBlock = function(r, g, b) { return this.closest(r, g, b); };
+  }
+}
+if (typeof Sim === "function") {
+  if (typeof Sim.prototype.recordTimeline !== "function") {
+    Sim.prototype.recordTimeline = function() { __flow.simRecordTimeline(this.id); return this; };
+  }
+  if (typeof Sim.prototype.stopTimeline !== "function") {
+    Sim.prototype.stopTimeline = function() { __flow.simStopTimeline(this.id); return this; };
+  }
+  if (typeof Sim.prototype.tickCount !== "function") {
+    Sim.prototype.tickCount = function() { return __flow.simTickCount(this.id); };
+  }
+  if (typeof Sim.prototype.machineGraph !== "function") {
+    Sim.prototype.machineGraph = function() { return JSON.parse(__flow.simMachineGraphJson(this.id)); };
+  }
+  if (typeof Sim.prototype.timelineActivity !== "function") {
+    Sim.prototype.timelineActivity = function() { return JSON.parse(__flow.simTimelineActivityJson(this.id)); };
+  }
+  if (typeof Sim.prototype.bakeTo !== "function") {
+    Sim.prototype.bakeTo = function(build) {
+      const bid = build instanceof Build ? build.id : String(build);
+      __flow.simBakeTo(this.id, bid);
+      return build;
+    };
+  }
+}
+class BuildAnimation {
+  constructor(id) { this.id = id; }
+  static create(name = "animation") { return new BuildAnimation(__flow.animCreate(String(name))); }
+  setDropAndPop(durationMs = 600, height = 8) { __flow.animSetDropAndPop(this.id, Number(durationMs), Number(height)); return this; }
+  setStepMs(ms) { __flow.animSetStepMs(this.id, Number(ms)); return this; }
+  setBlock(x, y, z, block) { __flow.animSetBlock(this.id, x | 0, y | 0, z | 0, String(block)); return this; }
+  groupCount() { return __flow.animGroupCount(this.id); }
+  durationMs() { return __flow.animDurationMs(this.id); }
+  frame(timeMs) { return JSON.parse(__flow.animFrameJson(this.id, Number(timeMs))); }
+  frameJson(timeMs) { return __flow.animFrameJson(this.id, Number(timeMs)); }
+  toBuild() { return new Build(__flow.animToBuild(this.id)); }
 }
 function __hydrateValue(v) {
   if (v === null || v === undefined || typeof v !== "object") return v;
@@ -510,6 +611,7 @@ function __hydrateValue(v) {
     if (v.__nucKind === "field") return new Field(v.__nucHandle);
     if (v.__nucKind === "sim") return new Sim(v.__nucHandle);
     if (v.__nucKind === "palette") return new Palette(v.__nucHandle);
+    if (v.__nucKind === "animation") return new BuildAnimation(v.__nucHandle);
   }
   if (Array.isArray(v)) return v.map(__hydrateValue);
   if (v instanceof Uint8Array) return v;
@@ -526,6 +628,7 @@ function __isDomainInstance(v) {
     v instanceof Material ||
     v instanceof Palette ||
     v instanceof Sim ||
+    v instanceof BuildAnimation ||
     v instanceof Image ||
     v instanceof McfunctionBuilder
   );
@@ -706,10 +809,55 @@ function __encodeForHost(v, depth) {
 const Blocks = {
   image: (file, width) => __flow.blocksImage(__encodeForHost(file, 0), width),
   skin: (username) => __flow.blocksSkin(username),
-  palette: (choice) => new Palette(__flow.blocksPalette(choice)),
-  pixelArt: (image, palette, opts) => new Build(__flow.blocksPixelArt(__encodeForHost(image, 0), palette instanceof Palette ? palette.id : palette, opts)),
+  palette(choice) {
+    const res = __flow.blocksPalette(choice ?? {});
+    return { palette: new Palette(res.paletteId), ids: res.ids, replace: res.replace };
+  },
+  pixelArt(image, palette, orientationOrOpts, dither) {
+    const palArg = palette instanceof Palette
+      ? { paletteId: palette.id, replace: {} }
+      : (palette && typeof palette === "object"
+          ? { paletteId: palette.palette instanceof Palette ? palette.palette.id : palette.palette, replace: palette.replace ?? {} }
+          : { paletteId: palette, replace: {} });
+    return new Build(__flow.blocksPixelArt(__encodeForHost(image, 0), palArg, orientationOrOpts, dither));
+  },
+  measure(build) {
+    const bid = build instanceof Build ? build.id : (build && typeof build === "object" && typeof build.id === "string" ? build.id : String(build));
+    return __flow.blocksMeasure(bid);
+  },
+  export(build, format = "schem") {
+    const bid = build instanceof Build ? build.id : (build && typeof build === "object" && typeof build.id === "string" ? build.id : String(build));
+    return __flow.blocksExport(bid, String(format ?? "schem"));
+  },
+  voxelizeModel(file, palette, opts = {}) {
+    const palArg = palette instanceof Palette
+      ? { paletteId: palette.id, ids: [], replace: {} }
+      : (palette && typeof palette === "object"
+          ? {
+              paletteId: palette.palette instanceof Palette ? palette.palette.id : palette.palette,
+              ids: Array.isArray(palette.ids) ? palette.ids : [],
+              replace: palette.replace ?? {},
+            }
+          : { paletteId: palette, ids: [], replace: {} });
+    const res = __flow.blocksVoxelizeModel(__encodeForHost(file, 0), palArg, opts ?? {});
+    return { schematic: new Build(res.schematicId), planned_dimensions: res.planned_dimensions };
+  },
+  extrudeFootprints(buildings, baseBlock = "minecraft:grass_block", name = "Building footprints") {
+    return new Build(__flow.blocksExtrudeFootprints(buildings, String(baseBlock), String(name)));
+  },
 };
 const Bytes = {
+  read(file) {
+    if (file instanceof Uint8Array) return file;
+    if (typeof file === "string") return __flow.bytesFromBase64(file);
+    if (!file || typeof file !== "object") throw new Error("Choose a file first.");
+    if (file.data instanceof Uint8Array) return file.data;
+    if (typeof file.data === "string") return __flow.bytesFromBase64(file.data);
+    if (typeof file.base64 === "string") return __flow.bytesFromBase64(file.base64);
+    if (Array.isArray(file.data)) return Uint8Array.from(file.data);
+    throw new Error("The file has no readable bytes.");
+  },
+  text: (bytes) => (bytes instanceof Uint8Array ? __flow.bytesToUtf8(__u8ToB64(bytes), true) : __flow.bytesToUtf8(bytes, false)),
   fromBase64: (b64) => __flow.bytesFromBase64(String(b64 ?? "")),
   toBase64: (bytes) => (bytes instanceof Uint8Array ? __u8ToB64(bytes) : __flow.bytesToBase64(bytes)),
   fromUtf8: (text) => __flow.bytesFromUtf8(String(text ?? "")),
@@ -999,6 +1147,12 @@ function dehydrateInputsForVm(
     session.palettes.set(id, maybeRaw);
     return { __nucHandle: id, __nucKind: 'palette' };
   }
+  if (ntype === 'BuildAnimation') {
+    const animations = ((session as any).animations ??= new Map<string, unknown>());
+    const id = `anim_${session.nextId++}`;
+    animations.set(id, maybeRaw);
+    return { __nucHandle: id, __nucKind: 'animation' };
+  }
 
   if (Array.isArray(value)) {
     return value.map((item) => dehydrateInputsForVm(item, session, nuc, handleTokens, depth + 1));
@@ -1036,6 +1190,8 @@ function rehydrateOutputsFromVm(
     if (session.fields.has(id)) return session.getField(id);
     if (session.sims.has(id)) return session.getSim(id);
     if (session.palettes.has(id)) return session.getPalette(id);
+    const animations = (session as any).animations as Map<string, unknown> | undefined;
+    if (animations?.has(id)) return animations.get(id);
   }
   // Encoded VM Uint8Array (`{ __flowBytesB64 }`) -> real Uint8Array
   if (keys.length === 1 && keys[0] === '__flowBytesB64' && typeof obj.__flowBytesB64 === 'string') {
@@ -1240,6 +1396,9 @@ export async function executeInPsychoscript(
       session.flushAll();
       const cowSupported = typeof (session as any).markSchematicShared === 'function';
       const rehydrated = rehydrateOutputsFromVm(outputVal, session);
+      if (containsMutableNativeHandle(rehydrated)) {
+        return false;
+      }
       const entryBlocks = estimateValueBlocks(rehydrated);
       if (entryBlocks > MAX_NODE_MEMO_BLOCKS) {
         // Huge schematic exceeds memo block budget: keep zero-copy passthrough
@@ -1414,71 +1573,429 @@ export async function executeInPsychoscript(
       async ([file, width]) => {
         if (!blocksHost?.image) throw Host.fail('Unavailable', 'Blocks.image is not available in this environment');
         const decoded = rehydrateOutputsFromVm(file, session);
-        return await blocksHost.image(decoded, width);
+        const img = await blocksHost.image(decoded, width);
+        if (img && img.data && ArrayBuffer.isView(img.data) && !(img.data instanceof Uint8Array)) {
+          return {
+            width: img.width,
+            height: img.height,
+            data: new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength),
+          };
+        }
+        return img;
       },
       { type: 'async' },
     ),
     blocksSkin: Host.fn(
       async ([username]) => {
         if (!blocksHost?.skin) throw Host.fail('Unavailable', 'Blocks.skin is not available in this environment');
-        return await blocksHost.skin(String(username));
+        const profile = await blocksHost.skin(String(username));
+        if (profile?.image?.data && ArrayBuffer.isView(profile.image.data) && !(profile.image.data instanceof Uint8Array)) {
+          return {
+            ...profile,
+            image: {
+              width: profile.image.width,
+              height: profile.image.height,
+              data: new Uint8Array(
+                profile.image.data.buffer,
+                profile.image.data.byteOffset,
+                profile.image.data.byteLength,
+              ),
+            },
+          };
+        }
+        return profile;
       },
       { type: 'async' },
     ),
     blocksPalette: Host.fn(([choice]) => {
-      if (blocksHost?.palette) {
-        const resolved = blocksHost.palette(choice ?? {});
-        const pal = resolved?.palette ?? resolved;
-        if (pal) {
-          const id = `pal_${session.nextId++}`;
-          session.palettes.set(id, pal);
-          return id;
+      try {
+        let resolved: { palette: unknown; ids: string[]; replace: Record<string, string> } | null = null;
+        if (blocksHost?.palette) {
+          resolved = blocksHost.palette(choice ?? {});
+        } else if (nuc?.Palette) {
+          resolved = resolvePalette(nuc, choice ?? {});
         }
+        if (!resolved?.palette) throw new Error('Nucleation Palette is not loaded');
+        const id = `pal_${session.nextId++}`;
+        session.palettes.set(id, resolved.palette);
+        return {
+          paletteId: id,
+          ids: Array.isArray(resolved.ids) ? resolved.ids : [],
+          replace: resolved.replace && typeof resolved.replace === 'object' ? resolved.replace : {},
+        };
+      } catch (err) {
+        throw Host.fail('PaletteError', err instanceof Error ? err.message : String(err));
       }
-      if (!nuc?.Palette) throw Host.fail('Unavailable', 'Nucleation Palette is not loaded');
-      const id = `pal_${session.nextId++}`;
-      session.palettes.set(id, nuc.Palette.concrete());
+    }),
+    blocksPixelArt: Host.fn(([image, palArg, orientationOrOpts, ditherArg]) => {
+      try {
+        const decImage = rehydrateOutputsFromVm(image, session) as {
+          width?: number;
+          height?: number;
+          data?: Uint8Array | Uint8ClampedArray | number[];
+        } | null;
+        if (!decImage || !decImage.data || !decImage.width || !decImage.height) {
+          throw new Error('Blocks.pixelArt requires an image { width, height, data }');
+        }
+        if (!nuc) throw new Error('Nucleation WASM is not loaded');
+        const palId =
+          typeof palArg === 'string'
+            ? palArg
+            : palArg && typeof palArg === 'object'
+              ? String((palArg as { paletteId?: string; id?: string }).paletteId ?? (palArg as { id?: string }).id ?? '')
+              : '';
+        const replace =
+          palArg && typeof palArg === 'object' && (palArg as { replace?: Record<string, string> }).replace
+            ? (palArg as { replace: Record<string, string> }).replace
+            : {};
+        const pal = palId && session.palettes.has(palId) ? session.getPalette(palId) : nuc.Palette?.concrete();
+        if (!pal) throw new Error('Palette not available');
+
+        const isOptsObj = orientationOrOpts && typeof orientationOrOpts === 'object';
+        const orientStr = String(
+          isOptsObj
+            ? (orientationOrOpts as { orientation?: string }).orientation ?? 'wall'
+            : orientationOrOpts ?? 'wall',
+        ).toLowerCase();
+
+        if (
+          blocksHost?.pixelArt &&
+          !isOptsObj &&
+          (orientStr === 'wall' || orientStr === 'floor') &&
+          typeof ditherArg !== 'string'
+        ) {
+          const res = blocksHost.pixelArt(
+            decImage,
+            { palette: pal, replace },
+            orientStr,
+            Boolean(ditherArg),
+          );
+          const native = (res as { native?: unknown })?.native ?? res;
+          return session.registerSchematic(native);
+        }
+
+        const o = (isOptsObj ? orientationOrOpts : {}) as Record<string, unknown>;
+        const orientation =
+          orientStr === 'floor' || orientStr === 'floor_xz'
+            ? nuc.ImageOrientation.FloorXz
+            : orientStr === 'wall_zy'
+              ? nuc.ImageOrientation.WallZy
+              : nuc.ImageOrientation.WallXy;
+        const rawDither = isOptsObj ? o.dither : ditherArg;
+        const ditherStr = String(rawDither ?? 'none').toLowerCase();
+        const dither =
+          rawDither === false || ditherStr === 'none'
+            ? nuc.ImageDither.None
+            : ditherStr === 'bayer' || ditherStr === 'bayer4'
+              ? nuc.ImageDither.Bayer4
+              : nuc.ImageDither.FloydSteinberg;
+        const raw = decImage.data;
+        const bytes =
+          raw instanceof Uint8Array
+            ? raw
+            : ArrayBuffer.isView(raw)
+              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+              : Uint8Array.from(raw);
+        const schem = pal.quantizeRgbaToSchematic(
+          bytes,
+          Number(decImage.width),
+          Number(decImage.height),
+          orientation,
+          dither,
+          Number(o.alphaThreshold ?? 128),
+        );
+        if (Object.keys(replace).length > 0 && typeof schem.replaceBlocksJson === 'function') {
+          schem.replaceBlocksJson(JSON.stringify(replace));
+        }
+        return session.registerSchematic(schem);
+      } catch (err) {
+        throw Host.fail('PixelArtError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    blocksMeasure: Host.fn(([buildId]) => {
+      try {
+        const s = session.getSchematic(String(buildId)) as {
+          tightDimensions(): { x: number; y: number; z: number };
+          countBlocksJson(): string;
+          blockCount(): number;
+        };
+        const d = s.tightDimensions();
+        const blocks = JSON.parse(s.countBlocksJson()) as Record<string, number>;
+        const count = Number(s.blockCount());
+        return {
+          dimensions: [d.x, d.y, d.z],
+          block_count: count,
+          blocks_used: blocks,
+          palette_size: Object.keys(blocks).length,
+          placed: count,
+        };
+      } catch (err) {
+        throw Host.fail('MeasureError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    blocksExport: Host.fn(([buildId, format]) => {
+      try {
+        const fmt = String(format ?? 'schem');
+        if (!['schem', 'litematic'].includes(fmt)) throw new Error('Unsupported output format.');
+        const s = session.getSchematic(String(buildId)) as {
+          toSchematicB64(): string;
+          toLitematicB64(): string;
+        };
+        return {
+          base64: fmt === 'litematic' ? s.toLitematicB64() : s.toSchematicB64(),
+          format: fmt,
+        };
+      } catch (err) {
+        throw Host.fail('ExportError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    blocksVoxelizeModel: Host.fn(([fileArg, palArg, optsArg]) => {
+      try {
+        if (!nuc?.Voxelizer) throw new Error('Nucleation Voxelizer is not loaded');
+        const decodedFile = rehydrateOutputsFromVm(fileArg, session);
+        const bytes = assetBytes(decodedFile);
+        const glb = bytes.length >= 4 && bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46;
+        const text = glb ? '' : textDecoder.decode(bytes);
+        if (!glb && !/^v\s/m.test(text)) throw new Error('That file is neither a GLB nor an OBJ.');
+
+        const palId =
+          typeof palArg === 'string'
+            ? palArg
+            : palArg && typeof palArg === 'object'
+              ? String((palArg as { paletteId?: string; id?: string }).paletteId ?? (palArg as { id?: string }).id ?? '')
+              : '';
+        const pal = palId && session.palettes.has(palId) ? session.getPalette(palId) : nuc.Palette.materials();
+        const ids =
+          palArg && typeof palArg === 'object' && Array.isArray((palArg as { ids?: string[] }).ids)
+            ? (palArg as { ids: string[] }).ids
+            : [];
+        const replace =
+          palArg && typeof palArg === 'object' && (palArg as { replace?: Record<string, string> }).replace
+            ? (palArg as { replace: Record<string, string> }).replace
+            : {};
+
+        const opts = (optsArg && typeof optsArg === 'object' ? optsArg : {}) as Record<string, unknown>;
+        const model = glb ? nuc.Voxelizer.loadGlb(bytes) : nuc.Voxelizer.loadObj(text);
+        const optionsJson = JSON.stringify({
+          target_size: Number(opts.target_size ?? opts.size ?? 64),
+          axis: String(opts.axis ?? opts.size_axis ?? 'longest'),
+          hollow: opts.hollow !== undefined ? Boolean(opts.hollow) : opts.shell !== undefined ? Boolean(opts.shell) : true,
+          lighting: opts.lighting ?? null,
+          untextured_block: opts.untextured_block ?? ids[0] ?? 'minecraft:stone',
+        });
+        const plan = JSON.parse(model.planJson(optionsJson)) as { dimensions: number[]; error?: string };
+        if (plan.error) throw new Error(plan.error);
+        const schematic = model.toSchematic(optionsJson, pal, String(opts.name ?? 'model'));
+        if (Object.keys(replace).length > 0 && typeof schematic.replaceBlocksJson === 'function') {
+          schematic.replaceBlocksJson(JSON.stringify(replace));
+        }
+        return {
+          schematicId: session.registerSchematic(schematic),
+          planned_dimensions: plan.dimensions,
+        };
+      } catch (err) {
+        throw Host.fail('VoxelizerError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    blocksExtrudeFootprints: Host.fn(([buildingsArg, baseBlock, name]) => {
+      try {
+        if (!nuc?.Geo) throw new Error('Nucleation Geo is not loaded');
+        const buildings = typeof buildingsArg === 'string' ? JSON.parse(buildingsArg) : buildingsArg;
+        if (!Array.isArray(buildings)) {
+          throw new Error('Footprints must be a JSON array of { polygon, height, block }.');
+        }
+        const schem = nuc.Geo.extrudeFootprints(
+          JSON.stringify(buildings),
+          normalizeBlockId(String(baseBlock ?? 'minecraft:grass_block')),
+          String(name ?? 'Building footprints'),
+        );
+        return session.registerSchematic(schem);
+      } catch (err) {
+        throw Host.fail('GeoError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    buildRotate: Host.fn(([buildId, axis, deg]) => {
+      try {
+        const id = String(buildId);
+        const entry =
+          typeof (session as any).ensureSchematicMutable === 'function'
+            ? (session as any).ensureSchematicMutable(id)
+            : { schem: session.getSchematic(id) };
+        session.flushSchematic(id);
+        const schem = entry.schem;
+        const d = Number(deg);
+        if (axis === 'x') schem.rotateSchematicX(d);
+        else if (axis === 'z') schem.rotateSchematicZ(d);
+        else schem.rotateSchematicY(d);
+        return true;
+      } catch (err) {
+        throw Host.fail('BuildError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    buildSetBlocks: Host.fn(([buildId, positions, block]) => {
+      try {
+        const id = String(buildId);
+        const entry =
+          typeof (session as any).ensureSchematicMutable === 'function'
+            ? (session as any).ensureSchematicMutable(id)
+            : { schem: session.getSchematic(id) };
+        session.flushSchematic(id);
+        const raw = Array.isArray(positions) ? positions : [];
+        const flat: number[] = [];
+        for (const item of raw) {
+          if (Array.isArray(item)) {
+            flat.push(Math.trunc(Number(item[0])), Math.trunc(Number(item[1])), Math.trunc(Number(item[2])));
+          } else {
+            flat.push(Math.trunc(Number(item)));
+          }
+        }
+        if (flat.length > 0) {
+          entry.schem.setBlocks(flat, normalizeBlockId(String(block)));
+        }
+        return true;
+      } catch (err) {
+        throw Host.fail('BuildError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    buildSetBlockEntity: Host.fn(([buildId, x, y, z, entityId, snbt]) => {
+      try {
+        const id = String(buildId);
+        const entry =
+          typeof (session as any).ensureSchematicMutable === 'function'
+            ? (session as any).ensureSchematicMutable(id)
+            : { schem: session.getSchematic(id) };
+        session.flushSchematic(id);
+        entry.schem.setBlockEntity(
+          Math.trunc(Number(x)),
+          Math.trunc(Number(y)),
+          Math.trunc(Number(z)),
+          normalizeBlockId(String(entityId)),
+          String(snbt ?? '{}'),
+        );
+        return true;
+      } catch (err) {
+        throw Host.fail('BuildError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    buildSetBarrelSignal: Host.fn(([buildId, x, y, z, rawSignal, rawFacing]) => {
+      try {
+        const id = String(buildId);
+        const entry =
+          typeof (session as any).ensureSchematicMutable === 'function'
+            ? (session as any).ensureSchematicMutable(id)
+            : { schem: session.getSchematic(id) };
+        session.flushSchematic(id);
+        const ix = Math.trunc(Number(x));
+        const iy = Math.trunc(Number(y));
+        const iz = Math.trunc(Number(z));
+        const sig = Math.max(0, Math.min(15, Math.round(Number(rawSignal) || 0)));
+        const facing = ['up', 'down', 'north', 'south', 'east', 'west'].includes(String(rawFacing ?? 'up'))
+          ? String(rawFacing ?? 'up')
+          : 'up';
+        entry.schem.setBlockFromString(ix, iy, iz, `minecraft:barrel[facing=${facing},open=false]`);
+        // Exact 64-stack item counts in a 27-slot barrel for comparator signals 0..15
+        // (valid in both Vanilla Minecraft and Nucleation mc-tick).
+        const BARREL_ITEMS = [0, 1, 124, 247, 371, 494, 618, 741, 865, 988, 1111, 1235, 1358, 1482, 1605, 1728];
+        let rem = BARREL_ITEMS[sig] ?? 0;
+        const slots: string[] = [];
+        let slot = 0;
+        while (rem > 0 && slot < 27) {
+          const cnt = Math.min(64, rem);
+          slots.push(`{Slot:${slot}b,id:"minecraft:redstone",count:${cnt}b,Count:${cnt}b}`);
+          rem -= cnt;
+          slot++;
+        }
+        entry.schem.setBlockEntity(ix, iy, iz, 'minecraft:barrel', `{Items:[${slots.join(',')}]}`);
+        return true;
+      } catch (err) {
+        throw Host.fail('BuildError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    palForMaterial: Host.fn(([palId, transparent]) => {
+      try {
+        const pal = session.getPalette(String(palId)) as { forMaterial(t: boolean): unknown };
+        const filtered = pal.forMaterial(Boolean(transparent));
+        const id = `pal_${session.nextId++}`;
+        session.palettes.set(id, filtered);
+        return id;
+      } catch (err) {
+        throw Host.fail('PaletteError', err instanceof Error ? err.message : String(err));
+      }
+    }),
+    palLen: Host.fn(([palId]) => {
+      const pal = session.getPalette(String(palId)) as { len(): number };
+      return Number(pal.len());
+    }),
+    simRecordTimeline: Host.fn(([simId]) => {
+      (session.getSim(String(simId)) as { recordTimeline(): void }).recordTimeline();
+      return true;
+    }),
+    simStopTimeline: Host.fn(([simId]) => {
+      (session.getSim(String(simId)) as { stopTimeline(): void }).stopTimeline();
+      return true;
+    }),
+    simTickCount: Host.fn(([simId]) => Number((session.getSim(String(simId)) as { tickCount(): number }).tickCount())),
+    simMachineGraphJson: Host.fn(([simId]) =>
+      String((session.getSim(String(simId)) as { machineGraphJson(): string }).machineGraphJson()),
+    ),
+    simTimelineActivityJson: Host.fn(([simId]) =>
+      String((session.getSim(String(simId)) as { timelineActivityJson(): string }).timelineActivityJson()),
+    ),
+    simBakeTo: Host.fn(([simId, buildId]) => {
+      const bid = String(buildId);
+      const entry =
+        typeof (session as any).ensureSchematicMutable === 'function'
+          ? (session as any).ensureSchematicMutable(bid)
+          : { schem: session.getSchematic(bid) };
+      session.flushSchematic(bid);
+      (session.getSim(String(simId)) as { bakeTo(s: unknown): void }).bakeTo(entry.schem);
+      return true;
+    }),
+    animCreate: Host.fn(([name]) => {
+      if (!nuc?.BuildAnimation) throw Host.fail('Unavailable', 'Nucleation BuildAnimation is not loaded');
+      const animations = ((session as any).animations ??= new Map<string, any>());
+      const id = `anim_${session.nextId++}`;
+      animations.set(id, nuc.BuildAnimation.create(String(name ?? 'animation')));
       return id;
     }),
-    blocksPixelArt: Host.fn(([image, palId, opts]) => {
-      const decImage = rehydrateOutputsFromVm(image, session) as { width?: number; height?: number; data?: Uint8Array | Uint8ClampedArray | number[] } | null;
-      if (!decImage || !decImage.data || !decImage.width || !decImage.height) {
-        throw Host.fail('InvalidArgument', 'Blocks.pixelArt requires an image { width, height, data }');
-      }
-      if (!nuc) throw Host.fail('Unavailable', 'Nucleation WASM is not loaded');
-      const pal = typeof palId === 'string' && session.palettes.has(palId)
-        ? session.getPalette(palId)
-        : nuc.Palette?.concrete();
-      if (!pal) throw Host.fail('Unavailable', 'Palette not available');
-      const o = (opts && typeof opts === 'object' ? opts : {}) as Record<string, unknown>;
-      const orientStr = String(o.orientation ?? (typeof opts === 'string' ? opts : 'wall_xy')).toLowerCase();
-      const orientation =
-        orientStr === 'floor' || orientStr === 'floor_xz'
-          ? nuc.ImageOrientation.FloorXz
-          : orientStr === 'wall_zy'
-            ? nuc.ImageOrientation.WallZy
-            : nuc.ImageOrientation.WallXy;
-      const ditherStr = String(o.dither ?? 'floyd_steinberg').toLowerCase();
-      const dither =
-        ditherStr === 'none' || o.dither === false
-          ? nuc.ImageDither.None
-          : ditherStr === 'bayer' || ditherStr === 'bayer4'
-            ? nuc.ImageDither.Bayer4
-            : nuc.ImageDither.FloydSteinberg;
-      const raw = decImage.data;
-      const bytes = raw instanceof Uint8Array
-        ? raw
-        : ArrayBuffer.isView(raw)
-          ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-          : Uint8Array.from(raw);
-      const schem = pal.quantizeRgbaToSchematic(
-        bytes,
-        Number(decImage.width),
-        Number(decImage.height),
-        orientation,
-        dither,
-        Number(o.alphaThreshold ?? 128),
-      );
+    animSetDropAndPop: Host.fn(([animId, durationMs, height]) => {
+      const anim = ((session as any).animations as Map<string, any> | undefined)?.get(String(animId));
+      if (!anim) throw Host.fail('InvalidHandle', `Unknown BuildAnimation handle: ${animId}`);
+      anim.setDefaultEffect(nuc!.AnimationEffect.dropAndPop(Number(durationMs), Number(height)));
+      return true;
+    }),
+    animSetStepMs: Host.fn(([animId, ms]) => {
+      const anim = ((session as any).animations as Map<string, any> | undefined)?.get(String(animId));
+      if (!anim) throw Host.fail('InvalidHandle', `Unknown BuildAnimation handle: ${animId}`);
+      anim.setStepMs(Number(ms));
+      return true;
+    }),
+    animSetBlock: Host.fn(([animId, x, y, z, block]) => {
+      const anim = ((session as any).animations as Map<string, any> | undefined)?.get(String(animId));
+      if (!anim) throw Host.fail('InvalidHandle', `Unknown BuildAnimation handle: ${animId}`);
+      anim.setBlock(Math.trunc(Number(x)), Math.trunc(Number(y)), Math.trunc(Number(z)), normalizeBlockId(String(block)));
+      return true;
+    }),
+    animGroupCount: Host.fn(([animId]) => {
+      const anim = ((session as any).animations as Map<string, any> | undefined)?.get(String(animId));
+      if (!anim) throw Host.fail('InvalidHandle', `Unknown BuildAnimation handle: ${animId}`);
+      return Number(anim.groupCount());
+    }),
+    animDurationMs: Host.fn(([animId]) => {
+      const anim = ((session as any).animations as Map<string, any> | undefined)?.get(String(animId));
+      if (!anim) throw Host.fail('InvalidHandle', `Unknown BuildAnimation handle: ${animId}`);
+      return Number(anim.durationMs());
+    }),
+    animFrameJson: Host.fn(([animId, timeMs]) => {
+      const anim = ((session as any).animations as Map<string, any> | undefined)?.get(String(animId));
+      if (!anim) throw Host.fail('InvalidHandle', `Unknown BuildAnimation handle: ${animId}`);
+      return String(anim.frameJson(Number(timeMs)));
+    }),
+    animToBuild: Host.fn(([animId]) => {
+      const anim = ((session as any).animations as Map<string, any> | undefined)?.get(String(animId));
+      if (!anim) throw Host.fail('InvalidHandle', `Unknown BuildAnimation handle: ${animId}`);
+      if (!nuc?.Schematic) throw Host.fail('Unavailable', 'Nucleation Schematic is not loaded');
+      const schem = nuc.Schematic.fromData(base64ToBytes(anim.toSchemB64()));
       return session.registerSchematic(schem);
     }),
   };
@@ -1486,7 +2003,7 @@ export async function executeInPsychoscript(
   const runtime = Runtime.make({
     limits: {
       timeoutMs: options.timeout ?? 60_000,
-      maxOutputBytes: options.maxOutputBytes ?? 1_000_000,
+      maxOutputBytes: options.maxOutputBytes ?? 16_000_000,
     },
     globals: () => ({ __nuc, __flow }),
   });

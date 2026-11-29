@@ -16,6 +16,12 @@ describe('ROM build block', () => {
 describe('EXAMPLE_FLOWS', () => {
   it('lists the built-in flows', () => {
     expect(EXAMPLE_FLOWS.map((f) => f.id)).toEqual([
+      'gpu-barrel-rom',
+      'terrain-data-pipeline',
+      'palette-gradient-studio',
+      'voxel-dataviz-charts',
+      'input-output-kitchen-sink',
+      'redstone-signal-analyzer',
       'island-cabin-builder',
       'sdf-playground',
       'build-animation',

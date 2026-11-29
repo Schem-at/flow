@@ -87,7 +87,7 @@
       },
       "data": {
         "label": "Record construction",
-        "code": "type Outputs = { animation: Nucleation.BuildAnimation }; type Inputs = { count: number };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.2, 'Recording construction');\n  const animation = Nucleation.BuildAnimation.create('Animated steps');\n  animation.setDefaultEffect(Nucleation.AnimationEffect.dropAndPop(600, 8));\n  animation.setStepMs(80);\n  for (let i = 0; i < inputs.count; i++) animation.setBlock(i, Math.floor(i / 3), 0, 'minecraft:gold_block');\n  return { animation };\n}",
+        "code": "type Outputs = { animation: BuildAnimation }; type Inputs = { count: number };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.2, 'Recording construction');\n  const animation = BuildAnimation.create('Animated steps');\n  animation.setDropAndPop(600, 8);\n  animation.setStepMs(80);\n  for (let i = 0; i < inputs.count; i++) animation.setBlock(i, Math.floor(i / 3), 0, 'minecraft:gold_block');\n  return { animation };\n}",
         "contract": {
           "inputs": {
             "count": {
@@ -124,7 +124,7 @@
       },
       "data": {
         "label": "Sample timeline",
-        "code": "type Outputs = { schematic: Nucleation.Schematic; frame: {}; durationMs: number }; type Inputs = { animation: Nucleation.BuildAnimation; timeMs: number };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.6, 'Sampling the timeline');\n  return {\n    schematic: Nucleation.Schematic.fromData(Bytes.fromBase64(inputs.animation.toSchemB64())),\n    frame: JSON.parse(inputs.animation.frameJson(inputs.timeMs)),\n    durationMs: inputs.animation.durationMs(),\n  };\n}",
+        "code": "type Outputs = { schematic: Build; frame: {}; durationMs: number }; type Inputs = { animation: BuildAnimation; timeMs: number };\nfunction generate(inputs: Inputs): Outputs {\n  progress(0.6, 'Sampling the timeline');\n  return {\n    schematic: inputs.animation.toBuild(),\n    frame: inputs.animation.frame(inputs.timeMs),\n    durationMs: inputs.animation.durationMs(),\n  };\n}",
         "contract": {
           "inputs": {
             "animation": {

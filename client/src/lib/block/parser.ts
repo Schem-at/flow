@@ -468,7 +468,20 @@ function mapTypeReference(
       return pruned({ kind: 'block', default: asString(c.default) });
     }
     case 'Schematic':
+    case 'Build':
       return { kind: 'schematic' };
+    case 'BuildAnimation':
+      return { kind: 'native', className: 'BuildAnimation' };
+    case 'Sim':
+      return { kind: 'native', className: 'TickSimulation' };
+    case 'Palette':
+      return { kind: 'native', className: 'Palette' };
+    case 'RustGrid':
+      return { kind: 'native', className: 'Grid2D' };
+    case 'RustField':
+      return { kind: 'native', className: 'Field' };
+    case 'Uint8Array':
+      return { kind: 'file' };
     case 'Image':
       return { kind: 'image' };
     case 'Vec3':
