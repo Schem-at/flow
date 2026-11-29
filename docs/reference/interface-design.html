@@ -37,6 +37,27 @@ p{margin:0 0 10px}.muted{color:var(--muted)}a{color:var(--accent)}code{font:13px
 <p class="muted">Approved 2026-11-29 and built in the <code>flow</code> repo (local commits, not pushed). Laravel is not updated.</p>
 <div class="fig"><p style="font-size:18px;margin:0"><b>Structure is something a flow <i>has</i>, not something you wire.</b></p><p class="muted" style="margin:6px 0 0">Single inputs stay single. Grouping is a construct you can merge and unmerge at will.</p></div>
 
+<h2>Built<small>Screenshots from the running editor, 2026-11-29</small></h2>
+<div class="fig"><img src="shots/section-card.png" alt="A section card on the canvas with three input rows and a header port" style="width:100%;border-radius:8px"><p class="cap">A section on the canvas: one row and port per input, plus the header port that carries all values on one wire.</p></div>
+<div class="fig"><img src="shots/interface-panel.png" alt="The Interface panel with input and output sections and a live form preview" style="width:100%;border-radius:8px"><p class="cap">The Interface panel: reorder and reshape input sections, group outputs and mark them to download as one zip, with a live form preview.</p></div>
+<div class="fig"><img src="shots/unmerge-refused.png" alt="A toast refusing to unmerge a section whose port is wired" style="width:100%;border-radius:8px"><p class="cap">Unmerging a section whose single-wire port is in use is refused, naming the wire.</p></div>
+<div class="fig"><span class="tag good">real output</span><div class="term">$ flow-run flows/image-to-schematic.json --help
+
+Image to schematic: Pixel art from any image, one block per pixel, as a wall or a floor.
+
+Source:
+  --file &lt;@path&gt;               Image. A PNG, JPEG or WebP picture, up to 8 MB. Transparent pixels stay empty. (required)
+
+Settings:
+  --width &lt;8..512&gt;             Width in blocks. Height follows the image's aspect ratio. (default 64)
+  --orientation &lt;wall|floor&gt;   Lay it. Wall stands the picture up facing south; floor lays it flat on the ground. (default wall)
+  --dither                     Dither. Mixes nearby blocks to fake colours the palette lacks. Looks better from far away. (default false) (or --no-dither)
+
+Materials:
+  --palette &lt;preset&gt;           Palette. Which blocks the picture may use. (default solid)
+
+Export:</div><p class="cap">Generated from a ported tool’s interface.</p></div>
+
 <h2>1. The problem today<small>The Form node is another input pretending to be structure</small></h2>
 <div class="two">
 <div class="fig"><span class="tag bad">today</span>
