@@ -554,6 +554,81 @@ if (typeof Build === "function") {
     };
   }
 }
+if (typeof Grid === "function") {
+  // Transparent lazy JS buffer for Grid.get/set so simple kid-friendly loops
+  // (grid.get(x, z) / grid.set(x, z, h)) run at bulk speed with zero FFI
+  // overhead per cell, automatically flushing back to Rust before native ops.
+  Grid.prototype.__ensureBuf = function() {
+    if (!this._buf) {
+      const snap = __flow.gridReadBuf(this.id);
+      this._w = snap.w;
+      this._h = snap.h;
+      this._buf = snap.data;
+      this._dirty = false;
+    }
+    return this._buf;
+  };
+  Grid.prototype.__flush = function() {
+    if (this._dirty && this._buf) {
+      __flow.gridWriteBuf(this.id, this._w, this._h, this._buf);
+      this._dirty = false;
+    }
+    return this;
+  };
+  Object.defineProperty(Grid.prototype, "width", {
+    get() { return this._w !== undefined ? this._w : __nuc.gridWidth(this.id); },
+    configurable: true,
+  });
+  Object.defineProperty(Grid.prototype, "height", {
+    get() { return this._h !== undefined ? this._h : __nuc.gridHeight(this.id); },
+    configurable: true,
+  });
+  Grid.prototype.get = function(x, z) {
+    const buf = this.__ensureBuf();
+    const ix = x | 0, iz = z | 0;
+    if (ix < 0 || iz < 0 || ix >= this._w || iz >= this._h) return 0;
+    return buf[iz * this._w + ix];
+  };
+  Grid.prototype.set = function(x, z, value) {
+    const buf = this.__ensureBuf();
+    const ix = x | 0, iz = z | 0;
+    if (ix >= 0 && iz >= 0 && ix < this._w && iz < this._h) {
+      buf[iz * this._w + ix] = +value;
+      this._dirty = true;
+    }
+    return this;
+  };
+  for (const m of ["normalize", "clamp", "scaleOffset", "terrace", "blur", "erode", "toHeightmap"]) {
+    const orig = Grid.prototype[m];
+    if (typeof orig === "function") {
+      Grid.prototype[m] = function(...args) {
+        this.__flush();
+        return orig.apply(this, args);
+      };
+    }
+  }
+  for (const m of ["add", "sub", "mul", "min", "max", "lerp", "toBiomes"]) {
+    const orig = Grid.prototype[m];
+    if (typeof orig === "function") {
+      Grid.prototype[m] = function(other, ...rest) {
+        this.__flush();
+        if (other && typeof other.__flush === "function") other.__flush();
+        return orig.call(this, other, ...rest);
+      };
+    }
+  }
+  if (typeof Grid.prototype.toArray !== "function") {
+    Grid.prototype.toArray = function() {
+      this.__flush();
+      return __flow.gridToArray(this.id);
+    };
+  }
+  if (typeof Grid.fromArray !== "function") {
+    Grid.fromArray = function(width, height, values) {
+      return new Grid(__flow.gridFromArray(width | 0, height | 0, values));
+    };
+  }
+}
 if (typeof Palette === "function") {
   if (typeof Palette.prototype.forMaterial !== "function") {
     Palette.prototype.forMaterial = function(transparent = false) {
@@ -786,24 +861,27 @@ const Table = {
   },
 };
 function __u8ToB64(bytes) {
-  const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i];
-    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
-    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-    out += A[a >> 2] + A[((a & 3) << 4) | (b >> 4)]
-      + (i + 1 < bytes.length ? A[((b & 15) << 2) | (c >> 6)] : "=")
-      + (i + 2 < bytes.length ? A[c & 63] : "=");
-  }
-  return out;
+  return __flow.bytesToBase64(bytes);
 }
-function __encodeForHost(v, depth) {
+function __encodeForHost(v, depth, seen) {
   if (depth > 20 || v === null || v === undefined || typeof v !== "object") return v;
-  if (v instanceof Uint8Array) return { __flowBytesB64: __u8ToB64(v) };
-  if (Array.isArray(v)) return v.map((item) => __encodeForHost(item, depth + 1));
+  if (typeof Grid === "function" && v instanceof Grid) {
+    v.__flush();
+    return { id: v.id };
+  }
+  if (v instanceof Uint8Array) {
+    if (!seen) seen = new Map();
+    let id = seen.get(v);
+    if (!id) {
+      id = __flow.registerBytes(v);
+      seen.set(v, id);
+    }
+    return { __flowBytesId: id };
+  }
+  if (!seen) seen = new Map();
+  if (Array.isArray(v)) return v.map((item) => __encodeForHost(item, depth + 1, seen));
   const out = {};
-  for (const k of Object.keys(v)) out[k] = __encodeForHost(v[k], depth + 1);
+  for (const k of Object.keys(v)) out[k] = __encodeForHost(v[k], depth + 1, seen);
   return out;
 }
 const Blocks = {
@@ -925,7 +1003,22 @@ class Image {
   constructor(width, height, data) {
     this.width = width | 0;
     this.height = height | 0;
-    this.data = data instanceof Uint8Array ? data : new Uint8Array(this.width * this.height * 4);
+    if (this.width <= 0 || this.height <= 0) {
+      throw new RangeError("Image dimensions must be positive (" + this.width + "x" + this.height + ")");
+    }
+    const byteLen = this.width * this.height * 4;
+    if (data instanceof Uint8Array) {
+      this.data = data;
+    } else if (byteLen <= 10_000_000) {
+      this.data = new Uint8Array(byteLen);
+    } else if (byteLen <= 64_000_000) {
+      this.data = __flow.allocBytes(byteLen);
+    } else {
+      throw new RangeError(
+        "Image " + this.width + "x" + this.height + " (" + Math.round(byteLen / 1048576) +
+        " MiB) exceeds the 64 MB image buffer limit (~4000x4000 max)."
+      );
+    }
   }
   static create(width, height) { return new Image(width, height); }
   static blank(width = 1, height = 1) { return new Image(Math.max(1, width), Math.max(1, height)); }
@@ -942,6 +1035,7 @@ class Image {
   }
   static fromField(field, palette = "viridis", options = {}) {
     if (field instanceof Grid) {
+      field.__flush();
       const rgba = __flow.gridToRgba(field.id, String(palette || "viridis"));
       return new Image(field.width, field.height, rgba);
     }
@@ -981,6 +1075,23 @@ class Image {
   fill(r, g, b, a = 255) {
     for (let i = 0; i < this.data.length; i += 4) {
       this.data[i] = r & 255; this.data[i + 1] = g & 255; this.data[i + 2] = b & 255; this.data[i + 3] = a & 255;
+    }
+    return this;
+  }
+  fillRect(x, y, w, h, r, g, b, a = 255) {
+    const x0 = Math.max(0, x | 0);
+    const y0 = Math.max(0, y | 0);
+    const x1 = Math.min(this.width, (x | 0) + (w | 0));
+    const y1 = Math.min(this.height, (y | 0) + (h | 0));
+    const rb = r & 255, gb = g & 255, bb = b & 255, ab = a & 255;
+    const d = this.data;
+    const stride = this.width * 4;
+    for (let py = y0; py < y1; py++) {
+      let idx = py * stride + x0 * 4;
+      for (let px = x0; px < x1; px++) {
+        d[idx] = rb; d[idx + 1] = gb; d[idx + 2] = bb; d[idx + 3] = ab;
+        idx += 4;
+      }
     }
     return this;
   }
@@ -1026,13 +1137,12 @@ class McfunctionBuilder {
 const Mcfunction = { builder: () => new McfunctionBuilder() };
 function __memoSafeInput(v, depth) {
   if (depth > 12 || v === null || v === undefined || typeof v !== "object") return v;
+  if (typeof Grid === "function" && v instanceof Grid) {
+    v.__flush();
+    return { id: v.id };
+  }
   if (v instanceof Uint8Array) {
-    let h = 2166136261;
-    for (let i = 0; i < v.length; i++) {
-      h ^= v[i];
-      h = Math.imul(h, 16777619);
-    }
-    return { __u8Sig: v.length + ":" + (h >>> 0).toString(36) };
+    return { __u8Sig: __flow.bytesHash(v) };
   }
   if (Array.isArray(v)) return v.map((item) => __memoSafeInput(item, depth + 1));
   const out = {};
@@ -1041,6 +1151,7 @@ function __memoSafeInput(v, depth) {
 }
 function __hasUint8Array(v, depth) {
   if (depth > 12 || v === null || v === undefined || typeof v !== "object") return false;
+  if (typeof Grid === "function" && v instanceof Grid) return false;
   if (v instanceof Uint8Array) return true;
   if (Array.isArray(v)) return v.some((item) => __hasUint8Array(item, depth + 1));
   for (const k of Object.keys(v)) {
@@ -1057,7 +1168,7 @@ async function __node_memo(nodeId, codeHash, inputVal, fn) {
   if (hit && hit.hit) return __hydrateValue(hit.value);
   const out = await fn();
   if (!__hasUint8Array(out, 0)) {
-    __flow.cacheStore(nodeId, codeHash, safeIn, out);
+    __flow.cacheStore(nodeId, codeHash, safeIn, __memoSafeInput(out, 0));
   }
   return out;
 }
@@ -1193,7 +1304,13 @@ function rehydrateOutputsFromVm(
     const animations = (session as any).animations as Map<string, unknown> | undefined;
     if (animations?.has(id)) return animations.get(id);
   }
-  // Encoded VM Uint8Array (`{ __flowBytesB64 }`) -> real Uint8Array
+  // Host-registered VM Uint8Array (`{ __flowBytesId }`) -> real Uint8Array (zero-base64 fast path)
+  if (keys.length === 1 && keys[0] === '__flowBytesId' && typeof obj.__flowBytesId === 'string') {
+    const store = (session as any).bytes as Map<string, Uint8Array> | undefined;
+    const hit = store?.get(obj.__flowBytesId);
+    if (hit) return hit;
+  }
+  // Legacy base64-encoded VM Uint8Array (`{ __flowBytesB64 }`) -> real Uint8Array
   if (keys.length === 1 && keys[0] === '__flowBytesB64' && typeof obj.__flowBytesB64 === 'string') {
     return base64ToBytes(obj.__flowBytesB64);
   }
@@ -1201,19 +1318,22 @@ function rehydrateOutputsFromVm(
   if (keys.length === 1 && keys[0] === '_lines' && Array.isArray(obj._lines)) {
     return (obj._lines as string[]).join('\n') + '\n';
   }
-  // Image returned as `{ width, height, data: Uint8Array | { __flowBytesB64 } }` -> normalize to Uint8ClampedArray for viewers
+  // Image returned as `{ width, height, data: Uint8Array | { __flowBytesId } | { __flowBytesB64 } }` -> normalize to Uint8ClampedArray for viewers
   if (
     typeof obj.width === 'number' &&
     typeof obj.height === 'number' &&
     obj.data &&
     typeof obj.data === 'object'
   ) {
+    const dataObj = obj.data as { __flowBytesId?: unknown; __flowBytesB64?: unknown };
     const rawData =
       obj.data instanceof Uint8Array
         ? obj.data
-        : typeof (obj.data as { __flowBytesB64?: unknown }).__flowBytesB64 === 'string'
-          ? base64ToBytes((obj.data as { __flowBytesB64: string }).__flowBytesB64)
-          : null;
+        : typeof dataObj.__flowBytesId === 'string'
+          ? (((session as any).bytes as Map<string, Uint8Array> | undefined)?.get(dataObj.__flowBytesId) ?? null)
+          : typeof dataObj.__flowBytesB64 === 'string'
+            ? base64ToBytes(dataObj.__flowBytesB64)
+            : null;
     if (rawData) {
       return {
         width: obj.width,
@@ -1460,6 +1580,27 @@ export async function executeInPsychoscript(
       else (logger?.info ?? logger?.log)?.(msg);
       return true;
     }),
+    allocBytes: Host.fn(([byteLen]) => {
+      const n = Math.max(0, Math.trunc(Number(byteLen)));
+      if (n > 64_000_000) throw Host.fail('RangeError', `Image buffer too large (${n} bytes)`);
+      return new Uint8Array(n);
+    }),
+    registerBytes: Host.fn(([bytes]) => {
+      const store: Map<string, Uint8Array> = ((session as any).bytes ??= new Map());
+      const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
+      const id = `u8_${session.nextId++}`;
+      store.set(id, arr);
+      return id;
+    }),
+    bytesHash: Host.fn(([bytes]) => {
+      const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
+      let h = 2166136261;
+      for (let i = 0; i < arr.length; i++) {
+        h ^= arr[i];
+        h = Math.imul(h, 16777619);
+      }
+      return `${arr.length}:${(h >>> 0).toString(36)}`;
+    }),
     bytesFromBase64: Host.fn(([b64]) => base64ToBytes(String(b64 ?? ''))),
     bytesToBase64: Host.fn(([bytes]) => {
       const arr = bytes instanceof Uint8Array ? bytes : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
@@ -1473,6 +1614,49 @@ export async function executeInPsychoscript(
           ? bytes
           : Uint8Array.from((bytes as ArrayLike<number>) ?? []);
       return textDecoder.decode(arr);
+    }),
+    gridReadBuf: Host.fn(([gridId]) => {
+      const grid = session.getGrid(String(gridId)) as {
+        width(): number;
+        height(): number;
+        copyDataInto(out: Float32Array): number;
+      };
+      const w = grid.width();
+      const h = grid.height();
+      const buf = new Float32Array(w * h);
+      grid.copyDataInto(buf);
+      return { w, h, data: Array.from(buf) };
+    }),
+    gridWriteBuf: Host.fn(([gridId, width, height, values]) => {
+      if (!nuc?.Grid2D) throw Host.fail('Unavailable', 'Nucleation Grid2D is not loaded');
+      const id = String(gridId);
+      const w = Math.max(1, Math.trunc(Number(width)));
+      const h = Math.max(1, Math.trunc(Number(height)));
+      const arr = values instanceof Float32Array ? values : Float32Array.from((values as ArrayLike<number>) ?? []);
+      const next = nuc.Grid2D.fromSlice(w, h, arr);
+      session.grids.set(id, next);
+      return true;
+    }),
+    gridToArray: Host.fn(([gridId]) => {
+      const grid = session.getGrid(String(gridId)) as {
+        width(): number;
+        height(): number;
+        copyDataInto(out: Float32Array): number;
+      };
+      const len = grid.width() * grid.height();
+      const buf = new Float32Array(len);
+      grid.copyDataInto(buf);
+      return Array.from(buf);
+    }),
+    gridFromArray: Host.fn(([width, height, values]) => {
+      if (!nuc?.Grid2D) throw Host.fail('Unavailable', 'Nucleation Grid2D is not loaded');
+      const w = Math.max(1, Math.trunc(Number(width)));
+      const h = Math.max(1, Math.trunc(Number(height)));
+      const arr = values instanceof Float32Array ? values : Float32Array.from((values as ArrayLike<number>) ?? []);
+      const grid = nuc.Grid2D.fromSlice(w, h, arr);
+      const id = `grd_${session.nextId++}`;
+      session.grids.set(id, grid);
+      return id;
     }),
     gridToRgba: Host.fn(([gridId, paletteName]) => {
       const grid = session.getGrid(String(gridId)) as {
@@ -2000,10 +2184,11 @@ export async function executeInPsychoscript(
     }),
   };
 
+  const maxOutputBytes = options.maxOutputBytes ?? 32_000_000;
   const runtime = Runtime.make({
     limits: {
       timeoutMs: options.timeout ?? 60_000,
-      maxOutputBytes: options.maxOutputBytes ?? 16_000_000,
+      maxOutputBytes,
     },
     globals: () => ({ __nuc, __flow }),
   });
@@ -2044,6 +2229,16 @@ export async function executeInPsychoscript(
     if (hitLabel) err.label = hitLabel;
     if (hitLine) err.lineNumber = hitLine;
     throw err;
+  }
+
+  if (
+    typeof outcome.value === 'string' &&
+    outcome.value.length >= maxOutputBytes &&
+    outcome.value.startsWith('{"__outputs":')
+  ) {
+    throw new Error(
+      `Flow output exceeded the ${Math.round(maxOutputBytes / 1_000_000)} MB transfer limit and was truncated. Reduce output/preview data size.`,
+    );
   }
 
   const rehydrated = rehydrateOutputsFromVm(outcome.value, session);

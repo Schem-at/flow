@@ -174,6 +174,7 @@ declare class Image {
   setPixel(x: number, y: number, r: number, g: number, b: number, a?: number): this;
   getPixel(x: number, y: number): [number, number, number, number];
   fill(r: number, g: number, b: number, a?: number): this;
+  fillRect(x: number, y: number, w: number, h: number, r: number, g: number, b: number, a?: number): this;
 }
 
 /** Heightfield + 3D SDF Field toolkit (supports both Rust Field DAG and 2D number[][] helpers). */
@@ -481,6 +482,7 @@ declare interface RustGrid {
   readonly height: number;
   get(x: number, z: number): number;
   set(x: number, z: number, value: number): this;
+  toArray(): number[];
   normalize(): RustGrid;
   clamp(lo: number, hi: number): RustGrid;
   scaleOffset(mul: number, add?: number): RustGrid;
@@ -500,6 +502,7 @@ declare interface RustGrid {
 declare const Grid: {
   fromField(field: RustField, width: number, height: number, opts?: { minX?: number; minZ?: number; y?: number; step?: number }): RustGrid;
   create(width: number, height: number, fill?: number): RustGrid;
+  fromArray(width: number, height: number, values: number[]): RustGrid;
   create<T>(width: number, height: number, value: T | ((x: number, z: number) => T)): T[][];
   width(grid: unknown[][]): number;
   height(grid: unknown[][]): number;

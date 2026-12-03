@@ -480,6 +480,8 @@ function mapTypeReference(
       return { kind: 'native', className: 'Grid2D' };
     case 'RustField':
       return { kind: 'native', className: 'Field' };
+    case 'Material':
+      return { kind: 'native', className: 'Material' };
     case 'Uint8Array':
       return { kind: 'file' };
     case 'Image':

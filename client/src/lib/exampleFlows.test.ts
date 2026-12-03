@@ -16,6 +16,9 @@ describe('ROM build block', () => {
 describe('EXAMPLE_FLOWS', () => {
   it('lists the built-in flows', () => {
     expect(EXAMPLE_FLOWS.map((f) => f.id)).toEqual([
+      'sculpted-archway-nodes',
+      'procedural-island-nodes',
+      'floating-sanctuary-nodes',
       'gpu-barrel-rom',
       'terrain-data-pipeline',
       'palette-gradient-studio',

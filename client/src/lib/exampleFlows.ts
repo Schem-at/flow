@@ -3,6 +3,9 @@ import showcase0 from '../../../flows/sdf-playground.json';
 import showcase1 from '../../../flows/build-animation.json';
 import showcase2 from '../../../flows/building-footprints.json';
 import showcase3 from '../../../flows/circuit-lab.json';
+import exampleArchwayNodes from '../../../flows/examples/sculpted-archway-nodes.json';
+import exampleIslandNodes from '../../../flows/examples/procedural-island-nodes.json';
+import exampleSanctuaryNodes from '../../../flows/examples/floating-sanctuary-nodes.json';
 import exampleTerrain from '../../../flows/examples/terrain-data-pipeline.json';
 import examplePalette from '../../../flows/examples/palette-gradient-studio.json';
 import exampleCharts from '../../../flows/examples/voxel-dataviz-charts.json';
@@ -788,6 +791,9 @@ export const EXAMPLE_ROM_GENERATOR_FLOW: FlowData = {
 
 export const EXAMPLE_FLOWS: FlowData[] = [
   ...[
+    exampleArchwayNodes,
+    exampleIslandNodes,
+    exampleSanctuaryNodes,
     exampleGpuRom,
     exampleTerrain,
     examplePalette,
